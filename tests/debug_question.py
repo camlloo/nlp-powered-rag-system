@@ -7,14 +7,13 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from tests.eval_medical import DATA, load_state, login  # noqa: E402
+from tests.eval_medical import load_state, login  # noqa: E402
 
 
 def main() -> None:
@@ -43,7 +42,8 @@ def main() -> None:
             title = h.get("title_path", "")
             content = h.get("content", "").replace("\n", " ")[:70]
             score = h.get("score")
-            print(f"  {h['chunk_id']}  {score if score is not None else '':<8} {title[-30:]} | {content}")
+            score_str = score if score is not None else ""
+            print(f"  {h['chunk_id']}  {score_str:<8} {title[-30:]} | {content}")
 
     if not args.skip_qa:
         qa = client.post("/qa", json={"kb_id": kb_id, "question": args.question})

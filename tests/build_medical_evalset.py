@@ -75,7 +75,8 @@ def build_open_qa() -> dict[str, int]:
         items = load_huatuo(RAW / src)
         rows = [
             {"id": f"huatuo-enc-{split}-{i:05d}", "questions": it["questions"],
-             "gold_answer": it["gold_answer"], "source": "FreedomIntelligence/huatuo_encyclopedia_qa"}
+             "gold_answer": it["gold_answer"],
+             "source": "FreedomIntelligence/huatuo_encyclopedia_qa"}
             for i, it in enumerate(items)
         ]
         write_jsonl(OUT / f"qa_open_{split}.jsonl", rows)
@@ -153,8 +154,9 @@ def build_retrieval_and_kb() -> dict:
 
     return {"retrieval_queries": len(queries), "qrels": len(qrels),
             "gold_docs": len(gold_pids), "corpus_eval": len(eval_pids),
-            "kb_cmedqa_files": len(list(kb_cmedqa.glob('part-*.md'))),
-            "kb_huatuo_items": len(items), "kb_huatuo_files": len(list(kb_huatuo.glob('part-*.md')))}
+            "kb_cmedqa_files": len(list(kb_cmedqa.glob("*.md"))),
+            "kb_huatuo_items": len(items),
+            "kb_huatuo_files": len(list(kb_huatuo.glob("*.md")))}
 
 
 def main() -> None:

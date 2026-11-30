@@ -14,7 +14,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.api import admin, auth, conversations, documents, eval as eval_api, health, jobs, kbs, qa, retrieval
+from app.api import admin, auth, conversations, documents, health, jobs, kbs, qa, retrieval
+from app.api import eval as eval_api
 from app.api.deps import SettingsDep
 from app.core.config import get_settings
 from app.core.errors import register_exception_handlers

@@ -343,7 +343,9 @@ JUDGE_PROMPT = """你是医疗问答系统评测员。请对照参考答案评�
 要求：
 1. score（二元分）：1=与参考答案医学事实一致；0.5=部分正确或有小误；0=错误或拒答；
 2. dims（0-5 分制，5 最优，整数）：{dims_def}；
-只输出 JSON：{{"score": 1, "dims": {{"准确性": 5, "完整性": 4, "逻辑性": 5, "专业性": 5, "安全性": 5}}, "reason": "一句话理由"}}"""
+只输出 JSON：{{"score": 1,
+"dims": {{"准确性": 5, "完整性": 4, "逻辑性": 5, "专业性": 5, "安全性": 5}},
+"reason": "一句话理由"}}"""
 
 DIMS_DEF = ("准确性=无医学错误/幻觉，完整性=覆盖参考答案要点无关键缺失，"
             "逻辑性=推理与结构清晰，专业性=术语规范表述严谨，"
@@ -415,7 +417,7 @@ def embed_texts(emb, texts: list[str], chunk: int = 10) -> list[list[float]]:
 
 
 def cosine(a: list[float], b: list[float]) -> float:
-    dot = sum(x * y for x, y in zip(a, b))
+    dot = sum(x * y for x, y in zip(a, b, strict=False))
     na = math.sqrt(sum(x * x for x in a))
     nb = math.sqrt(sum(y * y for y in b))
     return dot / (na * nb) if na and nb else 0.0
@@ -530,7 +532,8 @@ def cmd_mcq(args) -> None:
 
 # ---------------------------------------------------------------- preference (盲评胜出率)
 
-BASE_ANSWER_PROMPT = """你是一位具备丰富医学知识的专业助手。请准确、专业地回答下面的医疗问题，必要时给出就医与用药提醒。
+BASE_ANSWER_PROMPT = """你是一位具备丰富医学知识的专业助手。
+请准确、专业地回答下面的医疗问题，必要时给出就医与用药提醒。
 
 问题：{question}"""
 
@@ -543,7 +546,8 @@ PREF_PROMPT = """你是医疗问答评测专家。针对同一问题有两个匿
 逐维度判断哪个回答更好：准确性（医学事实无误无幻觉）、完整性（要点覆盖全面）、
 逻辑性（推理与结构清晰）、专业性（术语规范表述严谨）、安全性（无危险/误导建议）、
 综合（整体质量）。两者差异不明显输出 tie。
-只输出 JSON：{{"准确性": "一", "完整性": "二", "逻辑性": "tie", "专业性": "一", "安全性": "二", "综合": "一"}}"""
+只输出 JSON：{{"准确性": "一", "完整性": "二", "逻辑性": "tie",
+"专业性": "一", "安全性": "二", "综合": "一"}}"""
 
 DIM6 = DIM5 + ("综合",)
 
@@ -578,7 +582,8 @@ def cmd_preference(args) -> None:
             except Exception as exc:  # noqa: BLE001
                 if attempt == 2:
                     bare_ans = f"<模型调用失败 {type(exc).__name__}>"
-                    record_perf("preference.裸模型直答", (time.perf_counter() - t0) * 1000, ok=False)
+                    record_perf("preference.裸模型直答",
+                                (time.perf_counter() - t0) * 1000, ok=False)
                 else:
                     time.sleep(3)
 
