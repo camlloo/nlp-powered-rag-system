@@ -35,3 +35,4 @@ tests/data/medical/retrieval/
 tests/data/medical/kb/
 tests/data/medical/results/
 tests/data/medical/.kb_state.json
+*.pptx
