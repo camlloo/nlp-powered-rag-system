@@ -1,4 +1,4 @@
-"""检索结果的数据结构。"""
+"""检索结果的数据结构：两个召回通道各自的路条、证据块和总结果包。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ class ChannelHit:
 
     chunk_id: int
     score: float
-    cosine: float | None = None  # 仅向量通道填写
+    cosine: float | None = None  # 仅向量通道填写（余弦相似度）
 
 
 @dataclass
@@ -29,8 +29,14 @@ class EvidenceBlock:
 
 @dataclass
 class RetrievalResult:
+    """一次检索的全过程记录：状态、走了哪条路、每一步的排名和最终证据。
+
+    中间过程（lexical/vector/fused/reranked）不直接给用户，主要供
+    /retrieval/debug 调试和评测观测；evidence 才是真正进提示词的内容。
+    """
+
     status: str  # ok | insufficient_evidence | clarification_required
-    mode: str  # hybrid | lexical_only
+    mode: str  # hybrid | lexical_only（向量服务挂了会降级成后者）
     kb_id: int
     index_id: int | None
     query_original: str
@@ -42,4 +48,4 @@ class RetrievalResult:
     fused: list[ChannelHit] = field(default_factory=list)
     reranked: list[ChannelHit] = field(default_factory=list)
     evidence: list[EvidenceBlock] = field(default_factory=list)
-    gate: dict = field(default_factory=dict)
+    gate: dict = field(default_factory=dict)  # 证据门的判定指标

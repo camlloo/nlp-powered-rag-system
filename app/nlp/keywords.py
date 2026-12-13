@@ -1,9 +1,9 @@
-"""关键词抽取：对已生成的 tokens 计算 TF-IDF。
+"""关键词抽取：对每块已分好的词算 TF-IDF，取权重最高的当关键词。
 
-- 不使用 jieba.analyse 组件（默认分词会重新启用 HMM）；
-- 每块最多 MAX_KEYWORDS 个关键词；
-- IDF 取自当前文档集合，后续可替换为已发布知识库的版本化 IDF；
-- IDF 口径与 BM25 一致：log(1 + (N - df + 0.5) / (df + 0.5))。
+TF-IDF 的直觉：TF（词在这块里出现得多不多）乘 IDF（这词在整库里稀不
+稀有），乘出来就是"既在这块重要、又不烂大街"的分数。同分按词的
+字典序排，保证每次结果一样。不用 jieba.analyse——它内部重新开 HMM，
+破坏确定性。
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ MAX_KEYWORDS = 8
 
 
 def corpus_idf(tokens_lists: list[list[str]]) -> dict[str, float]:
-    """从文档集合统计 IDF（评测期固定实现，不混用不同口径）。"""
+    """从当前文档集合统计 IDF：越稀有的词值越高（与 BM25 同一口径）。"""
     n_docs = len(tokens_lists)
     df: Counter[str] = Counter()
     for tokens in tokens_lists:
@@ -27,12 +27,13 @@ def corpus_idf(tokens_lists: list[list[str]]) -> dict[str, float]:
 
 
 def extract_keywords(tokens_lists: list[list[str]]) -> list[list[str]]:
-    """对每个 chunk 的 tokens 抽取关键词，输出与输入一一对应。"""
+    """批量抽关键词：全库 IDF 只算一次，再逐块取 top。"""
     idf = corpus_idf(tokens_lists)
     return [top_keywords(tokens, idf) for tokens in tokens_lists]
 
 
 def top_keywords(tokens: list[str], idf: dict[str, float]) -> list[str]:
+    """单块的 top 关键词：分数降序，同分按字典序，最多 MAX_KEYWORDS 个。"""
     if not tokens:
         return []
     tf = Counter(tokens)

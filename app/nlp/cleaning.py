@@ -1,9 +1,13 @@
-"""文本清洗：展示文本与检索文本双表示。
+"""文本清洗：一份内容两种口径——给人看的和给检索用的。
 
-- 展示文本（content）：尽量保留标点、换行、编号和数值；
-- 检索文本（search_text）：NFKC、空白归一化、英文大小写归一化；
-  金额、单位、日期、版本号、产品型号、否定词和比较关系必须保留。
-- 页眉页脚按规则剔除：至少 3 页且在 60% 以上页面相同位置出现的相似短行。
+- 展示文本（content）：只删零宽字符和控制字符，标点、换行、编号、
+  数值都保留——这是用户在引用详情里看到的"原文"；
+- 检索文本（search_text）：洗得更狠，全半角统一、空白压缩、英文统一
+  小写，但金额、单位、日期、否定词这些改变语义的东西必须保住——
+  "不能吃"被洗成"能吃"，检索语义就完全反了。
+
+页眉页脚剔除：至少 3 页的文档里，同一个位置（首行/末行）出现相同短行
+的页面超过六成，基本就是页眉页脚，整篇统一删掉。
 """
 
 from __future__ import annotations
@@ -27,30 +31,29 @@ _HEADER_RATIO = 0.6
 
 
 def fold_pdf_noise(text: str) -> str:
-    """PDF 抽取噪声归一化：折叠点线引导符与连续空白（质量打分与切块前调用）。
+    """折叠 PDF 抽取噪声：目录页的" . . . "点线和连续空格压成单个空格。
 
-    目录页的 " .  .  . " 点线由空格与句点交替构成：空格计入字符总数但不计入
-    可读字符，会把可读比例拉低造成 needs_review 误判；残留点号也会进入切块
-    污染词项与向量。此处统一折叠为单个空格，换行结构保留。
+    点线里的空格会拉低可读字符比例，把好文档误判成 needs_review；
+    残留的点号还会混进检索词污染匹配。换行结构保留。
     """
     t = _DOT_LEADER_RE.sub(" ", text)
     return _SPACE_RE.sub(" ", t)
 
 
 def normalize_search_text(text: str) -> str:
-    """规范化检索文本：与 query 侧使用同一函数，保证词项口径一致。"""
+    """检索文本归一化：查询侧和文档侧用同一个函数，两边词项口径才对得上。"""
     t = unicodedata.normalize("NFKC", text)
     t = t.replace("\ufeff", "").replace("\u200b", "").replace("\u3000", " ")
     t = _SPACE_RE.sub(" ", t)
     t = re.sub(r" ?\n ?", "\n", t)
     t = _BLANK_RE.sub("\n\n", t)
-    # 英文大小写归一化：仅小写化 ASCII 字母，保留数字与 CJK
+    # 英文统一小写：只动 ASCII 字母，数字和中文不受影响
     t = "".join(ch.lower() if "a" <= ch <= "z" else ch for ch in t)
     return t.strip()
 
 
 def clean_display_text(text: str) -> str:
-    """展示文本清洗：仅去除零宽与控制字符，保留标点、换行、编号与数值。"""
+    """展示文本清洗：只删零宽与控制字符，其余原样保留。"""
     kept = []
     for ch in text:
         if ch in ("\n", "\t"):
@@ -61,10 +64,10 @@ def clean_display_text(text: str) -> str:
 
 
 def remove_repeated_page_lines(parsed: ParsedDocument) -> list[str]:
-    """剔除跨页页眉页脚，返回被移除的行（处理日志）。
+    """剔除跨页页眉页脚，返回被删的行（写进处理日志）。
 
-    仅对 PDF 生效：至少 3 页且在 60% 以上页面的相同位置（首行/末行）出现
-    的相似短行才标为候选；不得仅因句子重复就删除正文中的重复行。
+    只对 PDF 生效；正文里偶尔重复的句子不受影响——只有"位置相同
+    （首行/末行）+ 短行 + 大半数页面都出现"三个条件同时满足才删。
     """
     if parsed.fmt != "pdf" or len(parsed.blocks) < 3:
         return []
@@ -75,7 +78,7 @@ def remove_repeated_page_lines(parsed: ParsedDocument) -> list[str]:
 
 
 def _repeated_edge_lines(blocks: list[TextBlock]) -> set[tuple[str, str]]:
-    """各页首行/末行里重复出现的短行，返回 (位置, 归一化文本)。"""
+    """统计各页首行/末行，找出重复超过六成的短行，返回 (位置, 归一化文本)。"""
     page_count = len(blocks)
     counts: dict[str, Counter[str]] = {"first": Counter(), "last": Counter()}
     for block in blocks:
@@ -94,7 +97,7 @@ def _repeated_edge_lines(blocks: list[TextBlock]) -> set[tuple[str, str]]:
 
 
 def _strip_edge_lines(blocks: list[TextBlock], candidates: set[tuple[str, str]]) -> list[str]:
-    """按候选位置剔除页眉页脚（原位改写块文本），返回被移除的行。"""
+    """按候选位置删页眉页脚（原位改写块文本），返回被移除的行。"""
     removed: list[str] = []
     for block in blocks:
         lines = [ln for ln in block.text.splitlines() if ln.strip()]
@@ -112,4 +115,5 @@ def _strip_edge_lines(blocks: list[TextBlock], candidates: set[tuple[str, str]])
 
 
 def _normalize_line(line: str) -> str:
+    """行归一化：去空格、小写、统一全半角，用来比较两行是不是同一句。"""
     return unicodedata.normalize("NFKC", line).replace(" ", "").lower()

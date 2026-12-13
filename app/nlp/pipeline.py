@@ -1,7 +1,13 @@
-"""传统 NLP 流水线编排：解析结果 -> 清洗 -> 切块 -> 词项/关键词 -> 契约输出。
+"""NLP 流水线编排：解析结果进来，可直接入库的块出去。
 
-全程不调用任何模型；pipeline_version 指纹包含解析、清洗、切块与词典版本，
-规则或资源变更时指纹变化，触发下游缓存与索引幂等重建。
+    清洗 -> 切块 -> 配关键词 -> 去重 -> 拼向量输入
+
+全程不调用任何模型，纯规则，跑多少遍结果都一样。pipeline_version 是
+整条流水线的指纹（规则版本 + 词典指纹 + 切块参数）：任何规则或词典
+变了指纹就变，下游据此判断哪些块需要重算——这是向量缓存复用和索引
+幂等重建的基础。
+
+PDF 的页眉页脚剔除在切块前做（原位改写），切块拿到的就是干净文本。
 """
 
 from __future__ import annotations
@@ -19,6 +25,7 @@ RULES_VERSION = "3"
 
 
 def pipeline_version(settings: Settings) -> str:
+    """流水线指纹：规则版本 + 词典/停用词内容 + 切块参数的哈希。"""
     digest = hashlib.sha256()
     digest.update(RULES_VERSION.encode())
     digest.update(tokenizer.resource_fingerprint().encode())
@@ -32,9 +39,10 @@ def pipeline_version(settings: Settings) -> str:
 def build_embedding_input(
     doc_title: str, title_path: list[str], content: str, settings: Settings
 ) -> str:
-    """embedding_input 采用"文档标题、标题路径、正文"稳定模板，前缀限长。
+    """拼向量输入："文档标题 > 标题路径"做前缀 + 正文。
 
-    文档标题与标题路径连续重复的部分只保留一份（如 Markdown 首个 H1 即文档标题）。
+    标题和路径里连续重复的部分只留一份（比如 Markdown 首个 H1 就是
+    文档标题）；前缀限长，防止超长标题吃掉向量输入的额度。
     """
     parts: list[str] = []
     for item in [doc_title, *title_path]:
@@ -48,6 +56,7 @@ def build_embedding_input(
 
 
 def run_pipeline(parsed: ParsedDocument, settings: Settings | None = None) -> PipelineResult:
+    """流水线主入口：needs_review 直接原样返回；其余切块、配词、去重。"""
     settings = settings or get_settings()
     if parsed.quality and parsed.quality.needs_review:
         return PipelineResult(
@@ -80,11 +89,15 @@ def run_pipeline(parsed: ParsedDocument, settings: Settings | None = None) -> Pi
 
 
 def _make_drafts(parsed: ParsedDocument, settings: Settings) -> list[ChunkDraft]:
-    """切块，并为每块生成检索文本与词项（embedding_input 稍后统一补）。"""
+    """切块并配检索词；标题路径词重复计一次，让它权重翻倍。
+
+    这样做是修"名称只出现在标题里"的盲区：正文不含这个词时，普通
+    分词只有标题路径里那一次，权重太低；翻倍后 BM25 能召回了
+    （向量通道本来就带标题，两边口径也对齐了）。
+    """
     drafts: list[ChunkDraft] = []
     for piece in chunker.chunk_document(parsed, settings):
         search_text = cleaning.normalize_search_text(cleaning.clean_display_text(piece.content))
-        # 标题路径词进入词项统计：重复一次获得 tf≥2 加权，与向量通道口径对齐
         title_terms = tokenizer.content_terms(
             cleaning.normalize_search_text(" > ".join(piece.title_path))
         )
@@ -103,13 +116,14 @@ def _make_drafts(parsed: ParsedDocument, settings: Settings) -> list[ChunkDraft]
 
 
 def _attach_keywords(drafts: list[ChunkDraft]) -> None:
+    """给每块配关键词（全库 IDF 一次性算好再逐块抽）。"""
     keyword_lists = keywords.extract_keywords([d.tokens for d in drafts])
     for draft, kws in zip(drafts, keyword_lists, strict=False):
         draft.keywords = kws
 
 
 def _drop_duplicates(drafts: list[ChunkDraft]) -> tuple[list[ChunkDraft], int]:
-    """检索文本完全相同的块只保留第一个；返回 (保留的块, 剔除数)。"""
+    """检索文本完全相同的块只留第一个；返回 (保留的块, 剔除数)。"""
     seen: set[bytes] = set()
     unique: list[ChunkDraft] = []
     for draft in drafts:
@@ -121,7 +135,7 @@ def _drop_duplicates(drafts: list[ChunkDraft]) -> tuple[list[ChunkDraft], int]:
 
 
 def _locator(fmt: str, block_locators: list[dict]) -> dict:
-    """块定位收敛为可引用的原文位置：保留类型与首末定位（引用用块级定位）。"""
+    """块定位收敛成可引用的原文位置：保留类型和首末定位。"""
     spans = [block_locators[0]] if block_locators else []
     if len(block_locators) > 1:
         spans.append(block_locators[-1])

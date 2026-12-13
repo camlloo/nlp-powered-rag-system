@@ -1,6 +1,11 @@
-"""规则分句：中文按"。！？；"及段落边界，保护小数、IP、版本号、URL、编号等。
+"""规则分句：把一段话切成一条条完整的句子。
 
-引号闭合后再确认句末边界；每条保护规则配样本测试防止误切。
+按"。！？；!?;."这些句末符号切，但直接切会切坏很多东西：网址里的点、
+IP 地址、小数和版本号（30.5、v2.1.3）、"e.g.""No."这类缩写。办法是
+先用占位符把"不能切的地方"盖住，切完再原样还原。
+
+还有一个细节：句末标点出现在没闭合的引号里不算句子结束——
+他说："你好。"其实话还没说完，不能在那里下刀。
 """
 
 from __future__ import annotations
@@ -27,7 +32,7 @@ _QUOTE_PAIRS = {"“": "”", "«": "»", "「": "」", "『": "』", '"': '"', 
 
 
 def split_sentences(text: str) -> list[str]:
-    """分句并保留句尾符号；不修改任何被保护的模式。"""
+    """分句并保留句尾符号；被保护的模式原样还原，切出来的空句子丢掉。"""
     if not text or not text.strip():
         return []
 
@@ -47,10 +52,11 @@ def split_sentences(text: str) -> list[str]:
     for ch in masked:
         buffer.append(ch)
         if quote_stack and ch == quote_stack[-1]:
-            quote_stack.pop()
+            quote_stack.pop()  # 引号闭合了
         elif ch in _QUOTE_PAIRS:
-            quote_stack.append(ch)
+            quote_stack.append(ch)  # 开了个新引号
         if ch in SENT_PUNCT and not quote_stack:
+            # 引号全部闭合时的句末符号才是真句子边界
             sentences.append("".join(buffer))
             buffer = []
     tail = "".join(buffer)

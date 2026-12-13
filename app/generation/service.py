@@ -1,17 +1,22 @@
-"""问答编排：检索 → 证据门槛 → 上下文 → 生成 → 校验（重生成一次）→ 修订号复核 → 审计。
+"""问答编排：从一个问题到带引用的答案（或一次明确的拒答）。
 
-RAG 链路的关键约束：
+非流式完整链路：
 
-- **证据先行**：无合格证据直接 ``insufficient_evidence``，不调用生成模型，
-  把"资料不足"与"模型出错"严格区分；
-- **受控生成**：答案必须引用上下文里的 [S1]/[S2] 证据，校验失败最多重生成
-  一次；仍失败则只展示来源，不输出未校验答案；
-- **快照一致**：输出前复核知识库修订号（active_index_id / data_revision /
-  acl_revision）；变化说明索引或授权已被替换，返回 409 而不是给出过期答案；
-- **全量审计**：qa_request / qa_citation / qa_feedback 三表记录完整轨迹
-  （写库细节见 app/generation/audit.py）。
+    固定修订号 -> 检索 -> 不够格就拒答 -> 拼上下文 -> 生成 -> 校验引用
+    （不过就重生成一次）-> 出答案前复核修订号 -> 写审计
 
-流式路径的事件序列见 app/generation/streaming.py。
+四条原则，代码里处处能看到：
+
+- 证据先行：检索说证据不够就直接拒答，模型根本不被调用——把"资料
+  不足"和"模型出错"分得清清楚楚；
+- 受控生成：答案必须引用 [S1] 这类真实编号，校验不过最多重生成一次，
+  再不过就只展示来源，绝不输出没校验过的答案；
+- 快照一致：出答案前再对一次修订号，期间有人传了新文档或改了权限，
+  返回 409 请用户重问——宁可重问，不给过期答案；
+- 全量审计：每次问答（包括拒答和失败）都落库，事后能查清"当时基于
+  哪个索引、哪几块证据、给了什么答案"。
+
+流式路径（stream_ask）不做静默重生成，事件序列见 streaming.py。
 """
 
 from __future__ import annotations
@@ -42,7 +47,7 @@ from app.retrieval.service import RetrievalResult, RetrievalService
 
 logger = logging.getLogger(__name__)
 
-# 一次问答允许的最大生成次数：首次 + 校验失败后重生成一次
+# 一次问答允许的最大生成次数：第一次 + 校验失败后重生成一次
 MAX_GENERATION_ATTEMPTS = 2
 
 __all__ = ["INSUFFICIENT_ANSWER", "CitationInfo", "QaOutcome", "QaRun", "QaService"]
@@ -71,7 +76,7 @@ class QaService:
         top_k: int = 6,
         conversation_id: int | None = None,
     ) -> QaOutcome:
-        """非流式问答：完整校验后一次返回；证据不足时不调用模型。"""
+        """非流式问答：完整校验后一次给全；证据不足时不调用模型。"""
         run = self._open_run(
             kb_id=kb_id,
             principal=principal,
@@ -81,6 +86,7 @@ class QaService:
         )
         result = await self._retrieve(run, principal, history)
         if result.status in ("clarification_required", "insufficient_evidence"):
+            # 澄清不附答案；证据不足给一句固定的说明
             answer = None if result.status == "clarification_required" else INSUFFICIENT_ANSWER
             return self._finish(run, result, status=result.status, answer=answer)
 
@@ -88,7 +94,7 @@ class QaService:
         citations = build_citations(self._sessions, context.slots)
         answer, validation_error, usage = await self._generate_validated(run, context)
         if validation_error is not None:
-            # 展示合法来源供用户查看，不输出未校验答案
+            # 两次生成都没校验过：不硬给答案，把合法来源亮出来让用户自己看
             return self._finish(
                 run, result, status="answer_validation_failed", answer=None,
                 citations=citations, usage=usage, error_code=validation_error,
@@ -109,7 +115,8 @@ class QaService:
     ):
         """流式问答：meta → citations → delta* → done（或 notice / error）。
 
-        检索、证据门槛与修订号复核在流开始前完成；生成阶段逐片转发。
+        检索、证据门、修订号复核都在流开始前做完，所以 404/409 这类业务
+        错误仍以普通 HTTP 状态返回；流一旦开始就只出 SSE 事件。
         """
         run = self._open_run(
             kb_id=kb_id,
@@ -124,7 +131,7 @@ class QaService:
         if result.status in ("clarification_required", "insufficient_evidence"):
             yield end_without_answer(self, run, result)
             return
-        if self._state_changed(run):  # 流开始前复核修订号
+        if self._state_changed(run):  # 流开始前最后复核一次修订号
             yield end_stale(self, run, result)
             return
 
@@ -148,7 +155,7 @@ class QaService:
         top_k: int,
         conversation_id: int | None,
     ) -> QaRun:
-        """读取知识库并固定本次问答的修订号（此后所有输出都以此为准）。"""
+        """开题：读知识库并抄下当前修订号，之后所有输出都以这一刻为准。"""
         with self._sessions() as session:
             kb = session.get(KbCollection, kb_id)
             if not is_live_kb(kb, principal.tenant_id):
@@ -181,7 +188,7 @@ class QaService:
     async def _generate_validated(
         self, run: QaRun, context
     ) -> tuple[str | None, str | None, TokenUsage]:
-        """生成并做引用校验；不通过则重生成一次，返回最终文本与失败原因。"""
+        """生成加校验：不过就重生成一次；两次都不过返回失败原因。"""
         answer: str | None = None
         validation_error: str | None = None
         usage = TokenUsage()
@@ -205,7 +212,7 @@ class QaService:
         return answer, validation_error, usage
 
     def _state_changed(self, run: QaRun) -> bool:
-        """修订号是否已变化：索引发布、数据变更或授权变更任一发生即视为过期。"""
+        """再读一次知识库行，和进题时抄的修订号对：对不上就是被人动过。"""
         with self._sessions() as session:
             kb = session.get(KbCollection, run.kb_id)
             current = snapshot_state(kb)
@@ -222,7 +229,7 @@ class QaService:
         usage: TokenUsage | None = None,
         error_code: str | None = None,
     ) -> QaOutcome:
-        """输出前复核修订号，随后写审计三表。"""
+        """收尾必经之路：先复核修订号再写审计；修订号变了直接 409。"""
         citations = citations or []
         usage = usage or TokenUsage()
         if self._state_changed(run):
@@ -258,6 +265,7 @@ class QaService:
         citations: list[CitationInfo],
         usage: TokenUsage,
     ) -> None:
+        """把这次问答完整落库（写库细节见 audit.py）。"""
         write_qa_audit(
             self._sessions,
             run,
@@ -279,6 +287,7 @@ class QaService:
         answer: str | None,
         citations: list[CitationInfo],
     ) -> dict:
+        """SSE 的 done 事件载荷：状态、答案、引用、耗时一次给全。"""
         return {
             "status": status,
             "answer": answer,

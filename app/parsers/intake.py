@@ -1,8 +1,9 @@
-"""上传解析入口：三重校验、大小限制与对象存储读取。
+"""上传解析入口：一个文件从一堆字节到结构化文档的第一站。
 
-对象删除只允许经由 app.indexing.purge 的写入屏障协议执行，
-本模块不提供绕过屏障的直接删除接口。
-解析超时（120s）由 worker 层执行，本模块只做同步解析。
+parse_upload 按格式把活分给对应解析器（txt / markdown / docx / pdf）；
+load_upload 从对象存储把文件内容读回来。两件事不在这里做：
+删除对象只能走 indexing/purge 的写入屏障协议；解析超时（120 秒）
+由 worker 层负责，这里只管同步解析。
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from app.storage import MinioStorage
 
 _Parser = Callable[[bytes, str, Settings], ParsedDocument]
 
+# 格式 -> 解析器，一一对应
 _PARSERS: dict[DocFormat, _Parser] = {
     "txt": parse_txt,
     "markdown": parse_markdown,
@@ -35,6 +37,7 @@ def parse_upload(
     payload: bytes,
     settings: Settings | None = None,
 ) -> ParsedDocument:
+    """校验大小和格式，然后按格式分发；文件名去掉扩展名当默认标题。"""
     settings = settings or get_settings()
     check_size(len(payload), settings)
     fmt = detect_format(filename, content_type, payload)
@@ -43,5 +46,5 @@ def parse_upload(
 
 
 def load_upload(storage_uri: str, settings: Settings) -> bytes:
-    """读取对象；旧本地路径不会被当作存储回退。"""
+    """从对象存储读回文件内容；旧本地路径不会被当作存储回退。"""
     return MinioStorage(settings).get(storage_uri)

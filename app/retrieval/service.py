@@ -1,18 +1,22 @@
-"""检索编排：预处理 → 双路独立召回 → RRF 融合 → 规则重排 → MMR 证据选择。
+"""检索编排：一次提问从进来到选出证据的完整流程。
 
-检索阶段决定"模型能看到什么"，每次请求依次做：
+    预处理 -> 装载快照 -> 可见性裁剪 -> 双路召回 -> 合并重排 -> 选证据定去留
 
-1. **查询预处理**：改写指代、扩展同义词、抽实体；需要澄清时直接返回，
-   不消耗召回与生成预算。
-2. **装载快照**：按知识库行读取 active_index_id 与修订号，再由缓存管理器
-   装载并复核；装载期间索引 / 授权变化则要求重试（避免读到旧快照）。
-3. **可见性裁剪**：自己的 ∨ 公开 ∨ 组织标签匹配；管理员旁路。
-4. **双路召回**：BM25 词项召回 + 向量余弦召回各自独立 TopK；
-   查询向量不可用时降级 lexical_only，而不是整体失败。
-5. **融合与重排**：RRF 只利用排名，避免相加量纲不同的分值；
-   规则重排再按标题 / 实体命中微调。
-6. **证据门槛**：MMR 选块后判断证据是否足够；不足则拒答，
-   由上层直接返回 insufficient_evidence，不调用生成模型。
+一步步说：
+
+1. 预处理：收拾查询词、抽实体、处理指代；需要用户澄清就直接返回，
+   不浪费后面的召回和生成（见 query.py）。
+2. 装载快照：先读知识库行拿到当前索引号和修订号，缓存匹配就直接用，
+   不匹配就重新装载；装载完再复核一遍修订号，变了就报 Conflict 让
+   调用方重试——绝不用旧快照回答问题（见 cache.py）。
+3. 可见性裁剪：先按"自己的 / 公开的 / 同组织的"筛出允许参与打分的块，
+   没权限的内容不进排序，更不会进答案（见 visibility 判断）。
+4. 双路召回：BM25 靠关键词对上（bm25.py），向量靠语义像（fusion.py），
+   各自独立取前 50；向量服务挂了就只用 BM25，标注 lexical_only。
+5. 合并重排：RRF 把两份排名合成一份（fusion.py），规则重排再按标题和
+   实体命中微调（rerank.py）。
+6. 选证据定去留：MMR 选块兼顾相关和不重复（evidence.py），选出来够格
+   就 ok，不够格就 insufficient_evidence——上层直接拒答，不浪费生成。
 """
 
 from __future__ import annotations
@@ -48,10 +52,10 @@ __all__ = [
 
 
 def visible_chunk_ids(loaded: LoadedIndex, principal) -> set[int] | None:
-    """检索级可见性裁剪：返回允许的块 ID；None 表示不过滤（管理员或内部调用）。
+    """算出当前用户能看哪些块；None 表示不用过滤（管理员或内部调用）。
 
-    权限直接读快照里的冗余列（uploader / visibility / org_tag），
-    因此过滤发生在打分之前，未授权内容既不参与排序也不进入上下文。
+    权限信息在建索引时就写进了每块的冗余列，所以这里纯内存判断，
+    不用回数据库；过滤发生在打分之前，没权限的块根本不参与排序。
     """
     if principal is None or principal.can_see_all():
         return None
@@ -89,6 +93,7 @@ class RetrievalService:
         top_k: int = 6,
         principal=None,
     ) -> RetrievalResult:
+        """检索主流程：从一句原话到最终证据，任何一步走不通都会明确标出来。"""
         plan = preprocess(question, history)
         result = RetrievalResult(
             status="insufficient_evidence",
@@ -106,7 +111,7 @@ class RetrievalService:
 
         expected = self._expected_state(session_factory, kb_id, tenant_id)
         if expected is None:
-            return self._insufficient(result)
+            return self._insufficient(result)  # 库里还没有任何建好的索引
         loaded = await self._cache.ensure_loaded(
             session_factory=session_factory,
             kb_id=kb_id,
@@ -117,17 +122,17 @@ class RetrievalService:
         )
         result.index_id = loaded.index_id
         if not loaded.chunk_ids:
-            return self._insufficient(result)
+            return self._insufficient(result)  # 索引里一个块都没有
 
         allowed_ids = visible_chunk_ids(loaded, principal)
         if allowed_ids is not None and not allowed_ids:
-            return self._insufficient(result)
+            return self._insufficient(result)  # 一个可见的块都没有
         return await self._rank_and_select(result, loaded, plan, tenant_id, allowed_ids, top_k)
 
     # ---------------------------------------------------------------- 快照
 
     def _expected_state(self, session_factory, kb_id: int, tenant_id: int) -> KbState | None:
-        """读取知识库行的索引 / 修订号；无 active 快照时返回 None。"""
+        """读知识库行：当前索引号和修订号；库不存在或不属于本租户报 404。"""
         with session_factory() as session:
             kb = session.get(KbCollection, kb_id)
             if not is_live_kb(kb, tenant_id):
@@ -145,7 +150,7 @@ class RetrievalService:
         allowed_ids: set[int] | None,
         top_k: int,
     ) -> RetrievalResult:
-        """双路召回 → RRF 融合 → 规则重排 → MMR 选证据 → 证据门槛。"""
+        """召回、合并、重排、选证据，一路算完把结果填进 result。"""
         lexical = self._lexical_hits(loaded, plan, allowed_ids)
         vector_hits, mode = await self._vector_hits(
             loaded, plan.normalized, tenant_id, allowed_ids
@@ -176,7 +181,7 @@ class RetrievalService:
     def _lexical_hits(
         self, loaded: LoadedIndex, plan: QueryPlan, allowed_ids: set[int] | None
     ) -> list[tuple[int, float]]:
-        """BM25 词项召回；倒排结构挂在快照上，随快照换入换出只构建一次。"""
+        """BM25 词项召回。倒排索引第一次用时才建，建好挂在快照上随快照走。"""
         index_bm25 = loaded.derived.get("bm25")
         if index_bm25 is None:
             index_bm25 = bm25_module.BM25Index.build(
@@ -197,7 +202,7 @@ class RetrievalService:
         tenant_id: int,
         allowed_ids: set[int] | None,
     ) -> tuple[list[tuple[int, float]], str]:
-        """向量召回；查询向量不可用时降级为 lexical_only。"""
+        """向量召回；查询向量服务不可用就降级只用 BM25，不让整个检索挂掉。"""
         try:
             query_vector = await self._embedding.embed_query(query, tenant_id=tenant_id)
         except EmbeddingUnavailable:
@@ -215,7 +220,7 @@ class RetrievalService:
     # ---------------------------------------------------------------- 证据
 
     def _insufficient(self, result: RetrievalResult) -> RetrievalResult:
-        """无快照 / 无候选 / 无可见内容：统一返回证据不足，交由上层拒答。"""
+        """无索引 / 无块 / 无可见内容：统一按证据不足处理，交上层拒答。"""
         gate = self._gate(has_candidates=False, top_cosine=None, keyword_coverage=0.0)
         result.status = "insufficient_evidence"
         result.gate = gate.metrics
@@ -229,7 +234,7 @@ class RetrievalService:
         vector_hits: list[tuple[int, float]],
         has_candidates: bool,
     ):
-        """证据门槛：是否允许调用生成模型。"""
+        """证据门：决定要不要让大模型开口。指标一并返回，方便调试观察。"""
         coverage = (
             keyword_coverage(
                 plan.terms, [loaded.records[cid].search_text for cid in evidence_ids]
@@ -258,6 +263,7 @@ class RetrievalService:
         fused: list[tuple[int, float]],
         reranked: list,
     ) -> list[EvidenceBlock]:
+        """把选中的块 ID 还原成带正文和定位的证据块，给生成模型用。"""
         rrf_scores = dict(fused)
         rerank_scores = {item.chunk_id: item.rerank_score for item in reranked}
         blocks = []

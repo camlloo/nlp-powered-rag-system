@@ -1,14 +1,14 @@
-"""运行时索引缓存装载。
+"""运行时索引缓存：把一份快照装进内存，让检索能"全库打分"。
 
-检索需要"全库可打分"的结构：块文本、词项、向量矩阵与权限列。数据库是唯一
-持久化来源，本缓存只是可重建的运行时副本：
+检索要给全库的块打分排序，光查数据库一页页翻是不行的，所以把一份快照
+整包装进内存：每块的正文、检索词、向量矩阵、权限列一次到位。要点：
 
-- 每个知识库保留最近装载的快照，swap 原子替换；BM25 等派生结构挂在
-  ``LoadedIndex.derived`` 上，随快照一起换入换出。
-- 只装 ready 快照里未删除文档的块，权限列随块一起装进内存，检索期无需再查库。
-- 装载前后复核 active_index_id 与修订号：装载期间发布 / 删除 / 撤权都会使本次
-  装载失效（Conflict，由调用方重试），避免用旧快照回答。
-- 超出内存预算直接报错，不允许静默截断。
+- 每个知识库只留最近一份装载结果，新的换旧的，原子替换；BM25 倒排这类
+  派生结构挂在 derived 上，跟着快照一起换，不用每次重算。
+- 只装 ready 快照里未删除文档的块；权限列跟块一起装，检索期不再查库。
+- 装载完复核知识库的修订号：装载期间有人发了新快照、删了文档或改了
+  权限，这次装载直接作废（报 Conflict 让调用方重试），宁可重跑不用旧的。
+- 估算出来的内存量超预算就报错，绝不悄悄少装几块。
 """
 
 from __future__ import annotations
@@ -33,6 +33,8 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class ChunkRecord:
+    """内存里的一块：正文、检索词、词项，以及跟着文档冗余下来的权限列。"""
+
     chunk_id: int
     doc_version_id: int
     title_path: str
@@ -48,15 +50,18 @@ class ChunkRecord:
 
 @dataclass
 class LoadedIndex:
+    """一份装好的快照：块 ID 列表 + 向量矩阵 + 每块的记录，三者按位置对齐。"""
+
     kb_id: int
     index_id: int
     tenant_id: int
     data_revision: int
     acl_revision: int
     chunk_ids: list[int] = field(default_factory=list)
+    # 与 chunk_ids 按位置一一对应的向量矩阵，第 i 行就是第 i 块的向量
     matrix: np.ndarray = field(default_factory=lambda: np.empty((0, 0), dtype=np.float32))
     records: dict[int, ChunkRecord] = field(default_factory=dict)
-    # 派生运行时结构（如 BM25 索引）由检索侧按需构建并挂载，随快照换入换出
+    # 派生结构（如 BM25 倒排）按需构建后挂这里，随快照一起换入换出
     derived: dict[str, object] = field(default_factory=dict)
 
     def matches(
@@ -67,7 +72,7 @@ class LoadedIndex:
         data_revision: int,
         acl_revision: int,
     ) -> bool:
-        """缓存快照是否仍对应调用方刚读到的知识库状态。"""
+        """缓存里的快照是否就是调用方刚读到的那个状态（索引、修订号全对上）。"""
         return (self.tenant_id, self.index_id, self.data_revision, self.acl_revision) == (
             tenant_id,
             index_id,
@@ -76,6 +81,7 @@ class LoadedIndex:
         )
 
     def estimate_bytes(self) -> int:
+        """粗估这份快照占多少内存：向量 + 文本 + 每块 200 字节的固定开销。"""
         text_bytes = sum(
             len(r.content) + len(r.search_text) + len(r.title_path) + 32 * len(r.tokens)
             for r in self.records.values()
@@ -104,7 +110,7 @@ class IndexCacheManager:
         expected_data_revision: int,
         expected_acl_revision: int,
     ) -> LoadedIndex:
-        """调用方先读知识库行得到 expected_*；缓存匹配直接返回，否则装载并复核。"""
+        """保证拿到调用方刚读到的那个快照：缓存匹配直接用，否则装一份并复核。"""
         expected = (expected_index_id, expected_data_revision, expected_acl_revision)
         current = self._loaded.get(kb_id)
         if current and current.matches(
@@ -114,9 +120,11 @@ class IndexCacheManager:
             acl_revision=expected_acl_revision,
         ):
             return current
+        # 装载可能很慢（几万块 + 向量），丢到线程里干，别卡住事件循环
         index = await asyncio.to_thread(
             self._load, session_factory, kb_id, tenant_id, expected_index_id
         )
+        # 装载期间知识库可能变了（发布/删除/撤权），变了就作废这次装载
         self._require_unchanged(session_factory, kb_id, tenant_id, expected)
         self.swap(index)
         logger.info(
@@ -131,6 +139,7 @@ class IndexCacheManager:
     def _load(
         self, session_factory: sessionmaker, kb_id: int, tenant_id: int, index_id: int
     ) -> LoadedIndex:
+        """从数据库一次取齐：块 + 向量 + 文档权限列。"""
         with session_factory() as session:
             kb = session.get(KbCollection, kb_id)
             if not is_live_kb(kb, tenant_id):
@@ -149,6 +158,7 @@ class IndexCacheManager:
         revisions: tuple[int, int],
         rows: list,
     ) -> LoadedIndex:
+        """把查询行拼成 LoadedIndex；向量逐行堆成矩阵，和块 ID 按位置对齐。"""
         index = LoadedIndex(
             kb_id=kb_id,
             index_id=index_id,
@@ -182,7 +192,7 @@ class IndexCacheManager:
     def _require_unchanged(
         self, session_factory: sessionmaker, kb_id: int, tenant_id: int, expected: KbState
     ) -> None:
-        """装载后复核：装载期间发布 / 删除 / 撤权变化则放弃本次装载。"""
+        """装载完再读一次知识库行：索引号或修订号变了就放弃这次装载。"""
         with session_factory() as session:
             kb = session.get(KbCollection, kb_id)
             if not is_live_kb(kb, tenant_id) or active_state(kb) != expected:
@@ -198,7 +208,7 @@ class IndexCacheManager:
 
 
 def _chunk_rows(kb_id: int, tenant_id: int, index_id: int):
-    """块 + 向量 + 文档权限列一次装载：检索打分前即可裁剪可见性。"""
+    """查询：指定快照里未删除文档的全部块，连带向量与文档的权限列。"""
     return (
         select(
             KbChunk, KbEmbedding.embedding, KbDocument.uploader_user_id,
@@ -214,7 +224,7 @@ def _chunk_rows(kb_id: int, tenant_id: int, index_id: int):
         .where(
             KbChunk.kb_id == kb_id,
             KbChunk.index_id == index_id,
-            KbIndex.status == "ready",
+            KbIndex.status == "ready",  # 只装发布完成的快照
             KbDocument.deleted_at.is_(None),
             KbCollection.tenant_id == tenant_id,
         )
@@ -224,4 +234,5 @@ def _chunk_rows(kb_id: int, tenant_id: int, index_id: int):
 
 @lru_cache
 def get_index_cache() -> IndexCacheManager:
+    """进程内单例：所有请求共用一份缓存，命中率才有意义。"""
     return IndexCacheManager()

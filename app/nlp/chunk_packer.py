@@ -1,9 +1,13 @@
-"""装填：把同一小节里的句子装进目标长度的块。
+"""装填：把一个章节里的句子装进目标长度的块，块与块之间接上重叠。
 
-- 目标长度 CHUNK_MAX_CHARS、硬上限 CHUNK_HARD_MAX_CHARS，都把重叠计入；
-- 块满后取尾部完整句子作为下一块的开头（约 80 至 120 字）；
-- 表格不参与句子装填：整组不超限则单块，超限按行拆分并重复表头；
-- 不足 CHUNK_MIN_CHARS 的片段在同小节内合并。
+像装箱作业：目标长度 CHUNK_MAX_CHARS，硬上限 CHUNK_HARD_MAX_CHARS，
+两条线都得守。规则：
+
+- 一句一句装，装不下就结块，再把上一块尾部完整句子（约 80~120 字）
+  搬到下一块开头当"重叠"——检索命中下一块时，上一块的结尾语境还在；
+- 重叠也算长度；搬过来还是装不下就放弃重叠，别硬塞；
+- 表格不参与句子装填：整表不超限就单块，超限按行拆、每块重复表头；
+- 最后不到 CHUNK_MIN_CHARS 的小块并进前一块（同样不破硬上限）。
 """
 
 from __future__ import annotations
@@ -21,6 +25,8 @@ _SECONDARY_SEPARATORS = ("，", "、", "：", ";", ",", " ")
 
 @dataclass
 class ChunkPiece:
+    """一块切好的内容：标题路径 + 正文 + 来源定位；is_table 标记表格块。"""
+
     title_path: list[str]
     content: str
     locators: list[dict] = field(default_factory=list)
@@ -28,12 +34,13 @@ class ChunkPiece:
 
 
 class SentencePacker:
-    """把一个同小节内的句子依序装进块，相邻块之间保留完整句子的重叠。"""
+    """一个章节一个装填器：句子进、块出，当前装到哪了都记在实例里。"""
 
     def __init__(self, title_path: list[str], settings: Settings) -> None:
         self.target = settings.chunk_max_chars
         self.hard_max = settings.chunk_hard_max_chars
         self.min_chars = settings.chunk_min_chars
+        # 配置的重叠长度夹在 80~120 之间
         self.overlap = min(max(settings.chunk_overlap_chars, OVERLAP_MIN), OVERLAP_MAX)
         self._title_path = title_path
         self.pieces: list[ChunkPiece] = []
@@ -43,7 +50,7 @@ class SentencePacker:
         self._length = 0
 
     def add_paragraph(self, text: str, locator: dict) -> None:
-        """加入一个文本块（换行分隔的各行各算一段）。"""
+        """加一个文本块：按换行拆段，逐句装填。"""
         for paragraph in (p for p in text.split("\n") if p.strip()):
             for sent_idx, sent in enumerate(_bounded_sentences(paragraph, self.target)):
                 self._add_sentence(sent, starts_paragraph=sent_idx == 0, locator=locator)
@@ -64,16 +71,17 @@ class SentencePacker:
             self._parts, self._locators, self._length = [], [], 0
 
     def close(self) -> list[ChunkPiece]:
-        """结清当前块，并合并过短的片段。"""
+        """结清当前块，并把过短的片段合并掉。"""
         self.flush()
         return merge_short_pieces(self.pieces, self.min_chars, self.hard_max)
 
     def _add_sentence(self, sent: str, *, starts_paragraph: bool, locator: dict) -> None:
+        """装一句：先看要不要结块搬重叠，再看会不会破硬上限，然后入块。"""
         # 句子前缀（\n 或拼接空格）保守按 1 字符计入长度
         if self._parts and self._length + len(sent) + 1 > self.target:
             self._carry_overlap(sent)
         if self._parts and self._length + len(sent) + 1 > self.hard_max:
-            self.flush()
+            self.flush()  # 带着重叠也装不下：放弃重叠，从空块开始
         prefix = ""
         if self._parts:
             prefix = "\n" if starts_paragraph else _glue(self._parts[-1], sent)
@@ -83,7 +91,7 @@ class SentencePacker:
             self._locators.append(locator)
 
     def _carry_overlap(self, sent: str) -> None:
-        """块满：先结清，再把尾部完整句子带入新块作重叠；带入后仍装不下则放弃重叠。"""
+        """块满结清：把尾部完整句子带到新块开头；带过来还装不下就放弃重叠。"""
         tail = _tail_overlap(self._parts, self.overlap)
         self.flush()
         if not tail:
@@ -98,7 +106,7 @@ class SentencePacker:
 def merge_short_pieces(
     pieces: list[ChunkPiece], min_chars: int, hard_max: int
 ) -> list[ChunkPiece]:
-    """不足 min_chars 的片段并入上一块（表格块不参与，硬上限不突破）。"""
+    """太短的块并进前一块（表格块不参与，硬上限不突破）。"""
     merged: list[ChunkPiece] = []
     for piece in pieces:
         prev = merged[-1] if merged else None
@@ -111,6 +119,7 @@ def merge_short_pieces(
 
 
 def _can_absorb(prev: ChunkPiece | None, piece: ChunkPiece, min_chars: int, hard_max: int) -> bool:
+    """前一块能不能吞下这块：两块都不是表格、这块够短、合并后不超硬上限。"""
     if prev is None or piece.is_table or prev.is_table:
         return False
     return (
@@ -128,7 +137,7 @@ def _table_pieces(
         return [whole]
     header, *rows = text.split("\n")
     out: list[ChunkPiece] = []
-    buf = [header]
+    buf = [header]  # 每块都从表头开始，单独看也能看懂
     size = len(header)
     for row in rows:
         if size + len(row) + 1 > target and len(buf) > 1:
@@ -141,11 +150,12 @@ def _table_pieces(
 
 
 def _bounded_sentences(text: str, target: int) -> list[str]:
-    """分句；超长句按次级边界切分，最终以硬长度兜底。"""
+    """分句；超长句再按次级边界切，保证没有切不动的句子。"""
     return [part for sent in split_sentences(text) for part in _split_long(sent, target)]
 
 
 def _split_long(sent: str, target: int) -> list[str]:
+    """超长句切块：窗口内找最靠后的分隔符下刀；实在没有就按长度硬切。"""
     if len(sent) <= target:
         return [sent]
     parts: list[str] = []
@@ -164,7 +174,7 @@ def _split_long(sent: str, target: int) -> list[str]:
 
 
 def _tail_overlap(parts: list[str], overlap: int) -> list[str]:
-    """取尾部完整句子作重叠，总量不超过 overlap；单句即超限时放弃重叠。"""
+    """从尾部拿完整句子当重叠，总量不超 overlap；单句就超限则放弃。"""
     taken: list[str] = []
     total = 0
     for part in reversed(parts):
@@ -172,12 +182,13 @@ def _tail_overlap(parts: list[str], overlap: int) -> list[str]:
             break
         taken.insert(0, part)
         total += len(part)
-        if total >= OVERLAP_MIN:
+        if total >= OVERLAP_MIN:  # 攒够了就收手，不贪多
             return taken
     return taken
 
 
 def _join_parts(parts: list[str]) -> str:
+    """把句子列表拼成块文本（拼接处按中英文决定要不要补空格）。"""
     out = ""
     for part in parts:
         out = part if not out else out + _glue(out, part) + part
@@ -185,7 +196,7 @@ def _join_parts(parts: list[str]) -> str:
 
 
 def _glue(prev: str, nxt: str) -> str:
-    """中英文拼接修正：前尾与后首均为 ASCII 字母/数字时补空格。"""
+    """中英文拼接修正：前尾和后首都是 ASCII 字母/数字时补一个空格。"""
     if not prev or not nxt:
         return ""
     if _is_ascii_alnum(prev[-1]) and _is_ascii_alnum(nxt.lstrip()[0] if nxt.strip() else ""):
@@ -194,4 +205,5 @@ def _glue(prev: str, nxt: str) -> str:
 
 
 def _is_ascii_alnum(ch: str) -> bool:
+    """是不是 ASCII 字母或数字。"""
     return ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9")

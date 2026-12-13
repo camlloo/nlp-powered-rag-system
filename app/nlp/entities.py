@@ -1,7 +1,12 @@
-"""规则实体抽取：日期、金额、百分比、编号、版本与业务词典实体。
+"""规则实体抽取：用正则把硬信息抓出来——日期、金额、百分比、版本号等。
 
-例如"RAG 系统 v2.1 的 API 限额"应保留 rag、v2.1、api 和限额。
-供重排加权与近重复保护使用；不调用任何模型。
+抽出来的实体有两个用途：
+
+- 重排加权：查询里的版本号在块正文里原样出现，这块就加分（retrieval）；
+- 近重复保护：两段文字九成像，但金额或日期不同，就不能当成重复丢掉
+  （dedup 的"受保护差异"就是靠实体签名判的）。
+
+纯规则零模型：快、结果确定，缺点是覆盖面有限——够本项目用。
 """
 
 from __future__ import annotations
@@ -36,6 +41,8 @@ _ENTITY_RES: dict[str, list[re.Pattern[str]]] = {
 
 @dataclass(frozen=True)
 class Entity:
+    """一个实体：类型、原文、起止位置。"""
+
     type: str
     text: str
     start: int
@@ -43,6 +50,7 @@ class Entity:
 
 
 def extract_entities(text: str) -> list[Entity]:
+    """跑全部正则抓实体，按出现位置排序（同一位置的长的优先）。"""
     found: list[Entity] = []
     for etype, patterns in _ENTITY_RES.items():
         for pattern in patterns:
@@ -52,7 +60,7 @@ def extract_entities(text: str) -> list[Entity]:
 
 
 def dictionary_entities(text: str) -> list[Entity]:
-    """业务词典实体：词典词条在文本中的出现。"""
+    """业务词典实体：词典词条（产品名、术语）在文本中的每次出现。"""
     stopwords = load_stopwords()
     found: list[Entity] = []
     lowered = text.lower()
@@ -68,6 +76,7 @@ def dictionary_entities(text: str) -> list[Entity]:
 
 @lru_cache(maxsize=1)
 def _dictionary_terms() -> tuple[str, ...]:
+    """加载业务词典词条（小写）；只读一次，之后直接用缓存。"""
     from app.nlp.tokenizer import DICT_DIR
 
     terms: list[str] = []
@@ -81,5 +90,5 @@ def _dictionary_terms() -> tuple[str, ...]:
 
 
 def entity_signature(text: str) -> frozenset[tuple[str, str]]:
-    """实体签名：用于近重复保护比较（金额/日期/版本等变化不得视为重复）。"""
+    """实体签名：两段文本签名不同 = 金额/日期等变了，不能当重复处理。"""
     return frozenset((e.type, e.text) for e in extract_entities(text))

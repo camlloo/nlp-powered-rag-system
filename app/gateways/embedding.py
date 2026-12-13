@@ -1,10 +1,12 @@
-"""向量模型网关：批量、校验、L2 归一化、缓存与用量记录。
+"""向量模型网关：把文本变成向量，带缓存、限额和一整套"防坑"检查。
 
-- 批量每次不超过 10 条，按返回项 index 恢复输入顺序，校验缺项/重复；
-- 对每个返回向量校验长度、有限浮点值和非零范数，然后 L2 归一化；
-- 输入预算按 UTF-8 字节数保守校验，禁止静默截断；
-- 缓存键包含租户、模型、维度、输入模板版本与输入文本的 SHA-256，
-  正文相同但标题不同不会复用。
+给一段文本要向量时走这几步：先查缓存（算过就直接用，不花钱）->
+检查输入别超限 -> 估一眼睛这趟要花多少 token、额度够不够 ->
+没缓存的按 10 条一批调模型 -> 对返回结果逐项挑毛病。
+
+防的坑都不算小题大做：模型返回缺一项、乱序、维度不对、出 NaN、
+零向量，任何一条都直接报错，绝不带病上岗；向量最后都做 L2 归一化，
+这样检索时算点积就是余弦相似度。
 """
 
 from __future__ import annotations
@@ -37,6 +39,8 @@ __all__ = [
 
 @dataclass
 class EmbeddingResult:
+    """一次批量转向量的产物：矩阵（行序=输入序）、用量、缓存命中数。"""
+
     vectors: np.ndarray  # (n, dim) float32，已 L2 归一化
     usage: TokenUsage
     cache_hits: int = 0
@@ -54,7 +58,10 @@ class _CacheLookup:
 
 
 class VectorCache:
-    """进程内 LRU 缓存；数据库是唯一持久化来源，缓存可随时重建。"""
+    """进程内 LRU 向量缓存：最近用过的留前面，满了挤掉最旧的。
+
+    只是省钱的手段，不是存储：数据库才是唯一持久化来源，缓存丢了可以重算。
+    """
 
     def __init__(self, max_entries: int) -> None:
         self._max = max_entries
@@ -63,14 +70,14 @@ class VectorCache:
     def get(self, key: str) -> np.ndarray | None:
         vec = self._entries.get(key)
         if vec is not None:
-            self._entries.move_to_end(key)
+            self._entries.move_to_end(key)  # 刚用过，挪到队尾表示"新鲜"
         return vec
 
     def put(self, key: str, vec: np.ndarray) -> None:
         self._entries[key] = vec
         self._entries.move_to_end(key)
         while len(self._entries) > self._max:
-            self._entries.popitem(last=False)
+            self._entries.popitem(last=False)  # 挤掉最旧的一条
 
 
 class EmbeddingGateway:
@@ -101,7 +108,7 @@ class EmbeddingGateway:
         budget_scope_id: str = GLOBAL_SCOPE,
         template_version: str = INPUT_TEMPLATE_VERSION,
     ) -> EmbeddingResult:
-        """批量生成向量：结果顺序与输入一致，向量已 L2 归一化。"""
+        """批量转向量的主流程：查缓存 -> 预算 -> 调模型 -> 按输入顺序拼矩阵。"""
         if not texts:
             return EmbeddingResult(
                 np.empty((0, self._settings.embedding_dim), dtype=np.float32), TokenUsage()
@@ -116,7 +123,7 @@ class EmbeddingGateway:
     async def embed_query(
         self, text: str, *, tenant_id: int, template_version: str = INPUT_TEMPLATE_VERSION
     ) -> np.ndarray:
-        """查询向量；超时/不可用时抛 EmbeddingUnavailable，检索侧降级 BM25。"""
+        """查询向量：单条转向量的便捷入口；服务挂了抛 EmbeddingUnavailable。"""
         result = await self.embed_texts(
             [text], tenant_id=tenant_id, template_version=template_version
         )
@@ -125,6 +132,7 @@ class EmbeddingGateway:
     # ---------------------------------------------------------------- 步骤
 
     def _check_inputs(self, texts: list[str]) -> None:
+        """输入必须是非空字符串，且 UTF-8 字节数不超限；超限直接报错不截断。"""
         limit = self._settings.embedding_input_max_bytes
         for text in texts:
             if not isinstance(text, str) or not text:
@@ -136,6 +144,7 @@ class EmbeddingGateway:
     def _lookup_cache(
         self, texts: list[str], tenant_id: int, template_version: str
     ) -> _CacheLookup:
+        """逐条算缓存键并查缓存：命中记下来，没命中的进 pending 等着调模型。"""
         lookup = _CacheLookup(
             keys=[self._cache_key(tenant_id, template_version, text) for text in texts]
         )
@@ -180,6 +189,10 @@ class EmbeddingGateway:
             self._budget.add(tokens=tokens, scope_id=budget_scope_id)
 
     def _cache_key(self, tenant_id: int, template_version: str, text: str) -> str:
+        """缓存键 = 租户 + 模型 + 维度 + 模板版本 + 原文的哈希。
+
+        把输入文本整个编进键里：同一正文换个标题就是不同输入，不会错拿旧向量。
+        """
         raw = (
             f"{tenant_id}|{self._settings.embedding_model}|"
             f"{self._settings.embedding_dim}|{template_version}|{text}"
@@ -187,6 +200,7 @@ class EmbeddingGateway:
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     async def _call(self, batch: list[str]) -> tuple[np.ndarray, TokenUsage]:
+        """调一次向量接口，返回 (按输入顺序排好的向量, 用量)。"""
         response = await self._client.embeddings.create(
             model=self._settings.embedding_model,
             input=list(batch),
@@ -201,7 +215,10 @@ class EmbeddingGateway:
         return self._validated_vectors(items, len(batch)), TokenUsage.of(response.usage)
 
     def _validated_vectors(self, items, count: int) -> np.ndarray:
-        """校验形状、有限值与范数，返回 L2 归一化后的矩阵。"""
+        """逐项挑毛病：维度不对、出 NaN、范数为零都算模型返回坏了，报错处理。
+
+        全部过关才做 L2 归一化（归一化后点积 = 余弦相似度，检索那边就靠这个）。
+        """
         dim = self._settings.embedding_dim
         vectors = np.asarray([item.embedding for item in items], dtype=np.float32)
         if vectors.shape != (count, dim):

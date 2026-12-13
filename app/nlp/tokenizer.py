@@ -1,9 +1,12 @@
-"""分词与词项：jieba 词典模式，统一关闭 HMM。
+"""分词与词项：jieba 精确模式 + 业务词典，全程关闭 HMM。
 
-- 业务词典来自 resources/dictionaries/，停用词来自 resources/stopwords/；
-- 停用词仅影响关键词与 BM25 词项，不删除向量输入或答案展示文本中的词语；
-- 不得移除"不、未、禁止、除外、至少、最多"等可能改变答案含义的词；
-- 禁止使用 jieba.analyse 组件（其默认分词会重新启用 HMM）。
+- 业务词典在 resources/dictionaries/（产品名、术语等），启动时加载进
+  jieba，保证专有名词不被切碎；
+- 停用词在 resources/stopwords/，但"不、未、禁止、至少、最多"这类
+  否定和条件词受保护：就算出现在停用词表里也必须保留——"不能吃什么"
+  滤掉"不"字，检索就变成"能吃什么"，语义完全反了；
+- 用精确模式（HMM 关闭）保证同一段文本分出来的词永远一样；
+  不用 jieba.analyse——它会重新开 HMM，破坏确定性。
 """
 
 from __future__ import annotations
@@ -30,7 +33,7 @@ PROTECTED_WORDS = frozenset(
 
 @lru_cache(maxsize=1)
 def _ensure_jieba() -> None:
-    """进程内一次性初始化：加载业务词典。"""
+    """进程内一次性初始化：加载业务词典（之后 jieba 全局可用）。"""
     jieba.setLogLevel(60)  # 关闭 jieba 的 logger 输出
     if DICT_DIR.is_dir():
         for path in sorted(DICT_DIR.glob("*.dict")):
@@ -39,7 +42,7 @@ def _ensure_jieba() -> None:
 
 @lru_cache(maxsize=1)
 def load_stopwords() -> frozenset[str]:
-    """加载停用词并剔除受保护词。"""
+    """加载停用词并剔除受保护词（否定 / 条件词永不进停用表）。"""
     words: set[str] = set()
     if STOPWORDS_DIR.is_dir():
         for path in sorted(STOPWORDS_DIR.glob("*.txt")):
@@ -51,7 +54,7 @@ def load_stopwords() -> frozenset[str]:
 
 
 def resource_fingerprint() -> str:
-    """词典与停用词内容指纹，参与 pipeline_version。"""
+    """词典与停用词的内容指纹：改词典 = 指纹变 = 自动触发索引重建。"""
     digest = hashlib.sha256()
     for directory in (DICT_DIR, STOPWORDS_DIR):
         if directory.is_dir():
@@ -63,13 +66,13 @@ def resource_fingerprint() -> str:
 
 
 def tokenize(text: str) -> list[str]:
-    """jieba 词典模式分词，HMM 强制关闭；不过滤停用词。"""
+    """jieba 精确模式分词（HMM 关闭），不过滤停用词。"""
     _ensure_jieba()
     return [t for t in jieba.lcut(text, HMM=False) if t.strip()]
 
 
 def content_terms(text: str) -> list[str]:
-    """BM25/关键词使用的词项：分词后过滤停用词与纯标点。"""
+    """BM25 和关键词用的词项：分词后过滤停用词与纯标点。"""
     _ensure_jieba()
     stopwords = load_stopwords()
     terms: list[str] = []
@@ -78,6 +81,6 @@ def content_terms(text: str) -> list[str]:
         if not token or token in stopwords:
             continue
         if all(unicodedata.category(ch).startswith(("P", "Z", "C")) for ch in token):
-            continue
+            continue  # 整个词都是标点/符号/控制字符，不要
         terms.append(token)
     return terms

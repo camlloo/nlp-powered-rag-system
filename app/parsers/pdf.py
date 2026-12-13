@@ -1,7 +1,13 @@
-"""文本型 PDF 解析：逐页抽取、质量打分。
+"""文本型 PDF 解析：逐页抽文字，先打分再决定要不要这个文件。
 
-按可读文字比例、异常字符比例和页内文本密度打分；阈值由样本校准，
-低质量文件转 needs_review，不能直接发布索引。扫描件不进入首期范围。
+PDF 抽出来的原始文字很脏：一行句话被硬切成好几行、目录页全是点线。
+流程：逐页抽取 -> 折叠噪声（点线、连续空格）-> 按"可读比例 / 异常字符
+比例 / 页面文字密度"打分 -> 不达标就标 needs_review（不进索引），
+达标才继续往下切块。
+
+软换行合并：PDF 的每行都是硬断的，要靠"上一行没以句末标点收尾"判断
+哪两行其实是一句话，把断掉的句子接回去。
+加密 PDF 和扫描件（抽不出文字层）都不在支持范围。
 """
 
 from __future__ import annotations
@@ -22,6 +28,7 @@ _BULLET_RE = re.compile(r"^\s*(?:[-*+•·]|\d+[.、)])\s+")
 
 
 def parse_pdf(payload: bytes, title: str, settings: Settings) -> ParsedDocument:
+    """主流程：抽取 -> 去噪 -> 打分，每页成一个文本块（定位记页码）。"""
     page_texts = _extract_pages(payload, settings)
     # 抽取噪声归一化（点线引导符 / 连续空白）：打分与切块使用同一份折叠后文本
     page_texts = [fold_pdf_noise(text) for text in page_texts]
@@ -58,6 +65,7 @@ def _extract_pages(payload: bytes, settings: Settings) -> list[str]:
 
 
 def _score_pages(page_texts: list[str], settings: Settings) -> QualityReport:
+    """按三项指标打分：可读字符比例、异常字符比例、文字最少的页有多少字。"""
     total, readable, abnormal = _count_characters(page_texts)
     non_empty = [t for t in page_texts if t.strip()]
     min_page_chars = min((len(t.strip()) for t in non_empty), default=0)
@@ -74,7 +82,7 @@ def _score_pages(page_texts: list[str], settings: Settings) -> QualityReport:
 
 
 def _count_characters(page_texts: list[str]) -> tuple[int, int, int]:
-    """(字符总数, 可读字符数, 异常字符数)；换行与制表符不计入。"""
+    """统计 (字符总数, 可读字符数, 异常字符数)；换行与制表符不计入。"""
     total = readable = abnormal = 0
     for text in page_texts:
         for ch in text:
@@ -91,6 +99,7 @@ def _count_characters(page_texts: list[str]) -> tuple[int, int, int]:
 def _quality_reasons(
     readable_ratio: float, abnormal_ratio: float, min_page_chars: int, settings: Settings
 ) -> list[str]:
+    """把不达标项翻译成人话，作为 needs_review 的理由附在结果里。"""
     reasons: list[str] = []
     if readable_ratio < settings.pdf_min_readable_ratio:
         reasons.append(
@@ -106,6 +115,7 @@ def _quality_reasons(
 
 
 def _is_abnormal(ch: str) -> bool:
+    """异常字符：乱码占位符、私有区字符、控制字符（换行制表符除外）。"""
     if ch == "\ufffd":
         return True
     code = ord(ch)
@@ -115,7 +125,7 @@ def _is_abnormal(ch: str) -> bool:
 
 
 def _merge_soft_wraps(raw: str) -> str:
-    """PDF 软换行合并：与上一行是软换行关系则拼接，否则另起一行。"""
+    """软换行合并：与上一行是软换行关系则拼接，否则另起一行。"""
     merged: list[str] = []
     for line in raw.splitlines():
         line = line.rstrip()
@@ -129,14 +139,14 @@ def _merge_soft_wraps(raw: str) -> str:
 
 
 def _is_soft_wrap(prev: str, line: str) -> bool:
-    """上一行不以句末标点 / 冒号结束，且当前行不是列表项。"""
+    """上一行没以句末标点 / 冒号收尾，且当前行不是列表项，就算软换行。"""
     if _BULLET_RE.match(line):
         return False
     return not prev.rstrip().endswith(("。", "！", "？", "；", "：", "!", "?", ";", ":"))
 
 
 def _join_lines(prev: str, line: str) -> str:
-    """软换行处的拼接：断词去连字符，型号 / 编号保留连字符，中文之间不加空格。"""
+    """拼接规则：断词（小写接续）去连字符；型号编号保留连字符；中文之间不加空格。"""
     stripped_next = line.lstrip()
     if prev.endswith("-") and stripped_next:
         first = stripped_next[0]
@@ -150,4 +160,5 @@ def _join_lines(prev: str, line: str) -> str:
 
 
 def _is_cjk(ch: str) -> bool:
+    """是不是中文字符（含中文标点），决定拼接时要不要补空格。"""
     return "\u4e00" <= ch <= "\u9fff" or "\u3000" <= ch <= "\u303f" or ch in "，。！？；：、（）”"

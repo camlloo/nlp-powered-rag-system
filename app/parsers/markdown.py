@@ -1,6 +1,13 @@
-"""Markdown 解析：按标题 / 列表 / 代码块识别结构，保留代码内容。
+"""Markdown 解析：逐行认结构——标题、代码块、普通段落（含列表）。
 
-轻量行解析，不引入额外依赖；标题级别与标题路径信息供切块递归使用。
+不引入额外解析库，就三条规则：
+
+- # 开头是标题，# 的个数是层级，切块时靠它拼标题路径；
+- ``` 或 ~~~ 围起来的是代码块，内容一个字不动地保留；
+- 其余连续的行拼成一段：列表行只和列表行相连（编号原样保留），
+  碰到空行、标题、代码围栏就断段。
+
+文档里第一个一级标题会被当作整篇文档的标题。
 """
 
 from __future__ import annotations
@@ -16,6 +23,7 @@ _FENCES = ("```", "~~~")
 
 
 def parse_markdown(payload: bytes, title: str, settings: Settings) -> ParsedDocument:
+    """主循环：逐行认出代码块 / 标题 / 段落，直到文件结束。"""
     lines = _decode(payload).splitlines()
     blocks: list[TextBlock] = []
     i = 0
@@ -49,6 +57,7 @@ def _code_block(lines: list[str], start: int, blocks: list[TextBlock]) -> int:
 
 
 def _heading(match: re.Match, start: int, blocks: list[TextBlock]) -> None:
+    """标题块：# 的个数即层级，定位记原文行号。"""
     _add_block(
         blocks, "heading", match.group(2), {"type": "markdown", "line": start + 1},
         level=len(match.group(1)),
@@ -78,10 +87,12 @@ def _continues_paragraph(line: str, is_list: bool) -> bool:
 def _add_block(
     blocks: list[TextBlock], kind: str, text: str, locator: dict, level: int | None = None
 ) -> None:
+    """追加一个块，块号自动排（= 当前块数 + 1）。"""
     blocks.append(
         TextBlock(block_no=len(blocks) + 1, kind=kind, text=text, level=level, locator=locator)
     )
 
 
 def _decode(payload: bytes) -> str:
+    """按 UTF-8 解码，坏字节替换成占位符，不让个别乱码中断整个解析。"""
     return payload.decode("utf-8", errors="replace")

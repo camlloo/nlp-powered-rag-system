@@ -1,11 +1,12 @@
-"""引用构建：把证据槽位映射为可追溯的 S1..Sn 引用。
+"""引用构建：给每个证据槽发一张"身份证"（citation_id），把 [S1] 和原文连起来。
 
-引用是 RAG 可核验性的核心：每条引用同时保存
+答案里模型只会写 [S1]，但用户点开引用要看到完整的出处，所以每条引用同时存：
 
-- 请求内短编号（source_id，如 S1），供答案文本与前端高亮对应；
-- 服务端生成的不透明 citation_id（§9.3），访问详情时重新授权，
-  避免通过可枚举 ID 读取他人引用；
-- 块坐标与原文定位，供 GET /citations/{id} 还原出处。
+- source_id：请求内的短编号（S1），和答案文本一一对应；
+- citation_id：服务端随机生成的不透明标识。用户拿它来查引用详情时
+  会重新做权限检查——用随机 ID 而不是自增主键，就是防止有人枚举
+  ID 翻别人的引用；
+- 块坐标 + 文档标题 + 版本号 + 原文摘录，供详情页还原出处。
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from app.generation.run import CitationInfo
 
 
 def build_citations(session_factory: sessionmaker, slots) -> list[CitationInfo]:
-    """按证据顺序补齐文档标题/版本号，并生成引用标识。"""
+    """按证据顺序生成引用：查一次库拿标题和版本号，逐条生成随机标识。"""
     if not slots:
         return []
     doc_version_ids = {slot.doc_version_id for slot in slots}
@@ -39,7 +40,7 @@ def build_citations(session_factory: sessionmaker, slots) -> list[CitationInfo]:
         citations.append(
             CitationInfo(
                 source_id=slot.source_id,
-                # 服务端生成的不可预测标识（§9.3）：避免枚举他人引用
+                # 随机标识：不可预测、不可枚举，查详情时重新授权
                 citation_id=secrets.token_urlsafe(16),
                 chunk_id=slot.chunk_id,
                 doc_version_id=slot.doc_version_id,

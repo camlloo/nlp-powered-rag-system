@@ -1,8 +1,14 @@
-"""流式问答的收尾事件与生成阶段：逐片转发、引用校验、审计与 done 载荷。
+"""流式问答的事件生成：delta 转发、答案校验、写审计、收尾事件。
 
-流式路径不做静默重生成——校验失败以 notice + status 标注（"重生成一次"
-只用于完整校验后返回的非流式 ask）。函数接收 QaService 实例以复用其
-审计与修订号复核逻辑。
+流式路径的原则和非流式一样，只是"给答案"的方式变成逐片推送：
+
+- 检索和修订号复核发生在流开始前（见 service.stream_ask），
+  这里的职责只管生成阶段；
+- 生成中途模型挂了：把已推给用户的碎片记进审计，再发一个 error 事件，
+  不假装什么都没发生；
+- 流式不做静默重生成（用户已经看到了半个答案，重生成等于倒带），
+  校验不过就发 notice 说明"以下是可查证的来源"；
+- done 事件照常复核修订号并写审计——推完了不等于万事大吉。
 """
 
 from __future__ import annotations
@@ -23,11 +29,12 @@ VALIDATION_NOTICE = "答案未通过引用校验，以下为可查证的来源�
 
 
 def event(name: str, data: dict) -> dict:
+    """SSE 事件的统一形状：{"event": 事件名, "data": 载荷}。"""
     return {"event": name, "data": data}
 
 
 def end_without_answer(service, run: QaRun, result: RetrievalResult) -> dict:
-    """需要澄清或证据不足：不调用模型，直接收尾。"""
+    """检索完就定了结局（澄清 / 证据不足）：不调模型，直接发 done 收场。"""
     answer = None if result.status == "clarification_required" else INSUFFICIENT_ANSWER
     service._finish(run, result, status=result.status, answer=answer)
     return event(
@@ -37,7 +44,7 @@ def end_without_answer(service, run: QaRun, result: RetrievalResult) -> dict:
 
 
 def end_stale(service, run: QaRun, result: RetrievalResult) -> dict:
-    """流开始前发现修订号已变化：记审计并以 error 事件收场。"""
+    """流开始前发现修订号变了：写审计，发 error 事件，不给过期答案。"""
     service._audit(
         run,
         result,
@@ -53,7 +60,7 @@ def end_stale(service, run: QaRun, result: RetrievalResult) -> dict:
 async def stream_generation(
     service, run: QaRun, result: RetrievalResult, context, citations: list[CitationInfo]
 ):
-    """逐片转发生成结果；结束时校验引用、复核修订号并写审计。"""
+    """边生成边转发；生成完校验引用，写审计，发 done。"""
     accumulated: list[str] = []
     try:
         async for piece in service._chat.generate_stream(
@@ -62,9 +69,10 @@ async def stream_generation(
             budget_scope_id="qa",
         ):
             if piece["delta"]:
-                accumulated.append(piece["delta"])
+                accumulated.append(piece["delta"])  # 记下来，最后要拼成完整答案校验
                 yield event("delta", {"text": piece["delta"]})
     except AppError as exc:
+        # 模型中途挂了：已推给用户的碎片如实入账，再发 error 收场
         service._audit(
             run,
             result,

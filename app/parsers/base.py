@@ -1,6 +1,13 @@
-"""解析器公共基础：格式识别（扩展名 + MIME + 文件签名三重校验）与解析限制。
+"""解析器公共基础：上传时的"安检口"。
 
-解析限制（大小、页数、压缩展开）在此统一执行。
+一个文件要进门，得过三道检查：
+
+1. 扩展名（.pdf / .docx / .txt / .md）：先看它自称是什么；
+2. MIME 类型（浏览器报的内容类型）：再看传输方说它是什么；
+3. 文件签名（文件开头几个字节）：最后亲自验货。
+
+三道检查互相矛盾就拒收——比如扩展名叫 .txt、开头却是 %PDF-，
+八成是改了名的文件。大小、页数、压缩包展开体积的限制也在这里统一执行。
 """
 
 from __future__ import annotations
@@ -37,7 +44,7 @@ MIME_FORMATS: dict[str, DocFormat | None] = {
 
 
 def detect_format(filename: str, content_type: str | None, payload: bytes) -> DocFormat:
-    """扩展名 + MIME + 文件签名三重校验，任一明确冲突即拒绝。"""
+    """三重校验入口：扩展名定格式，MIME 和文件签名负责"验货"。"""
     ext = PurePosixPath(filename.lower()).suffix
     ext_fmt = EXT_FORMATS.get(ext)
     if ext_fmt is None:
@@ -72,6 +79,7 @@ def _check_signature(payload: bytes, ext_fmt: DocFormat) -> None:
 
 
 def _is_docx_zip(payload: bytes) -> bool:
+    """检查 ZIP 里有没有 word/document.xml：没有就不是真 DOCX。"""
     try:
         with zipfile.ZipFile(io.BytesIO(payload)) as zf:
             return "word/document.xml" in zf.namelist()
@@ -80,6 +88,7 @@ def _is_docx_zip(payload: bytes) -> bool:
 
 
 def check_size(payload_len: int, settings: Settings) -> None:
+    """大小检查：空文件报错，超过上限报 413。"""
     if payload_len <= 0:
         raise PayloadTooLarge("空文件")
     if payload_len > settings.max_upload_bytes:
@@ -89,7 +98,7 @@ def check_size(payload_len: int, settings: Settings) -> None:
 
 
 def check_zip_expansion(payload: bytes, settings: Settings) -> None:
-    """校验压缩文件展开大小，防止 DOCX 解压异常（zip 炸弹）。"""
+    """防 zip 炸弹：DOCX 解压后的总大小超限就拒绝。"""
     try:
         with zipfile.ZipFile(io.BytesIO(payload)) as zf:
             total = sum(info.file_size for info in zf.infolist())
@@ -102,5 +111,6 @@ def check_zip_expansion(payload: bytes, settings: Settings) -> None:
 
 
 def ensure_page_count(page_count: int, settings: Settings) -> None:
+    """PDF 页数超限直接拒绝（几百页的资料不该进课程系统）。"""
     if page_count > settings.max_pdf_pages:
         raise PayloadTooLarge(f"PDF 页数 {page_count} 超过限制 {settings.max_pdf_pages}")

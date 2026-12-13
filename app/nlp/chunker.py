@@ -1,10 +1,12 @@
-"""规则切块：先按标题层级切小节，再把小节内容装填成块。
+"""规则切块：先按标题层级切小节，再把每个小节装填成块。
 
-- 按"文档标题 -> 一级标题 -> 二级标题 -> 段落 -> 句子"自上而下划分，不跨章节拼接；
-- 列表保留编号与引导句；
-- 表格按"表名、表头、当前行"转换为文本，每块只含同一张表的少量行。
+划分遵循"文档标题 -> 一级标题 -> 二级标题 -> 段落 -> 句子"的层级，
+绝不跨章节拼接——两个不相关小节塞进同一块，检索时两头都匹配不清。
 
-长度目标、句子重叠与短片段合并见 chunk_packer.py。
+表格单独处理：按"表名、表头、当前行"转成文本，每块只装同一张表的
+少量行，长表会重复表头，保证每块都能独立看懂。
+
+长度目标、句子重叠这些数字活儿在 chunk_packer.py。
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ _Unit = tuple[str, dict, bool]
 
 
 def chunk_document(parsed: ParsedDocument, settings: Settings) -> list[ChunkPiece]:
+    """主入口：逐小节切块，所有小节的块按顺序拼起来返回。"""
     pieces: list[ChunkPiece] = []
     for title_path, blocks in _build_sections(parsed):
         pieces.extend(_chunk_section(title_path, _units_from_blocks(blocks), settings))
@@ -27,7 +30,11 @@ def chunk_document(parsed: ParsedDocument, settings: Settings) -> list[ChunkPiec
 
 
 def _build_sections(parsed: ParsedDocument) -> list[tuple[list[str], list[TextBlock]]]:
-    """按标题层级切分小节；标题路径不含文档标题（文档标题单独入 embedding 前缀）。"""
+    """按标题层级切小节；标题路径不含文档标题（它单独进向量输入前缀）。
+
+    stack 里记着当前生效的各级标题，遇到新标题就把比它层级深或同级的
+    弹出去——这就是"二级标题回到一级标题下面"的正确归属。
+    """
     sections: list[tuple[list[str], list[TextBlock]]] = []
     stack: list[tuple[int, str]] = []
     current_path: list[str] = []
@@ -54,6 +61,7 @@ def _build_sections(parsed: ParsedDocument) -> list[tuple[list[str], list[TextBl
 def _chunk_section(
     title_path: list[str], units: list[_Unit], settings: Settings
 ) -> list[ChunkPiece]:
+    """一个装填器管一个小节：段落逐句装，表格整组装。"""
     packer = SentencePacker(title_path, settings)
     for text, locator, is_table in units:
         if is_table:
@@ -64,7 +72,7 @@ def _chunk_section(
 
 
 def _units_from_blocks(blocks: list[TextBlock]) -> list[_Unit]:
-    """小节内块转装填单元：连续表格行按组格式化，段落与代码原样。"""
+    """小节内的块转成装填单元：连续表格行按组格式化，段落原样。"""
     units: list[_Unit] = []
     i = 0
     while i < len(blocks):
@@ -84,15 +92,17 @@ def _units_from_blocks(blocks: list[TextBlock]) -> list[_Unit]:
 
 
 def _is_table_row(block: TextBlock) -> bool:
+    """这个块是不是表格行。"""
     return block.kind == "table_row" and bool(block.table)
 
 
 def _in_table(block: TextBlock, table_no: int) -> bool:
-    """块是否是指定编号表格的行。"""
+    """块是否属于指定编号的表格（连续同表行合并成一组的依据）。"""
     return _is_table_row(block) and block.table.table_no == table_no
 
 
 def _format_table(table_no: int, headers: list[str], rows: list[tuple[int, list[str]]]) -> str:
+    """表格转文本：第一行表头，之后每行"第 N 行：单元格 | 单元格"。"""
     header = " | ".join(headers) if headers else ""
     lines = [f"表格{table_no} 表头：{header}"]
     for row_no, row in rows:

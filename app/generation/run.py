@@ -1,10 +1,11 @@
-"""一次问答请求的上下文与结果对象。
+"""一次问答的数据对象：请求上下文、单条引用、最终结果。
 
-这些数据结构不依赖服务实现，审计、引用与接口层可以单独复用：
+这几个结构不依赖具体服务实现，审计、引用和接口层都能单独复用：
 
-- ``QaRun``：请求的固定上下文（租户、问题、修订号），避免在方法间搬运参数；
-- ``CitationInfo``：答案里的 [Sn] 与原文块、定位、摘录的映射；
-- ``QaOutcome``：一次问答的最终结果（状态、答案、引用、用量）。
+- QaRun：这次问答的"身份证"——谁在哪个库问了什么，以及进题时抄下的
+  知识库修订号（出答案前再对一遍，变了就说明库被动过）；
+- CitationInfo：一条引用的完整信息，能序列化给前端也能写进审计表；
+- QaOutcome：一次问答的最终交付：状态、答案、引用、用量。
 """
 
 from __future__ import annotations
@@ -17,6 +18,8 @@ from app.gateways.client import TokenUsage
 
 @dataclass(frozen=True)
 class QaRun:
+    """一次问答的固定上下文；expected_state 是进题时的（索引号，修订号）。"""
+
     request_id: str
     started: float
     kb_id: int
@@ -28,15 +31,16 @@ class QaRun:
     conversation_id: int | None = None
 
     def latency_ms(self) -> int:
+        """这次问答跑了多少毫秒（从对象创建算起）。"""
         return int((time.monotonic() - self.started) * 1000)
 
 
 @dataclass
 class CitationInfo:
-    """一条可追溯引用：模型答案里的 [S1] 标识 → 具体文档块与原文摘录。"""
+    """一条可追溯引用：答案里的 [S1] 对应哪块原文、什么位置、摘了哪句。"""
 
     source_id: str
-    citation_id: str  # 不透明标识，GET /citations/{id} 重新授权
+    citation_id: str  # 不透明随机标识，GET /citations/{id} 时重新授权
     chunk_id: int
     doc_version_id: int
     document_title: str
@@ -45,7 +49,7 @@ class CitationInfo:
     quote: str
 
     def to_payload(self, *, include_chunk_ids: bool = False) -> dict:
-        """SSE / JSON 共用的引用载荷；流式首包额外带块坐标供前端定位。"""
+        """序列化成接口载荷；流式首包额外带块坐标，前端定位高亮用。"""
         payload = {
             "source_id": self.source_id,
             "citation_id": self.citation_id,
@@ -62,6 +66,8 @@ class CitationInfo:
 
 @dataclass
 class QaOutcome:
+    """一次问答的最终结果（非流式接口的返回体就由它展开）。"""
+
     request_id: str
     # answered | insufficient_evidence | clarification_required | answer_validation_failed
     status: str

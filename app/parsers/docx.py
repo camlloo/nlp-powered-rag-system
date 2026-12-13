@@ -1,7 +1,9 @@
-"""DOCX 解析：按文档 XML 顺序遍历段落与表格。
+"""DOCX 解析：按文档 XML 的真实顺序遍历段落和表格。
 
-不能先读全部段落再读全部表格；记录标题样式、段落号、表格号与行号。
-DOCX 无稳定页码，引用使用标题路径与段落位置，不伪造页码。
+一条红线：必须按 body XML 的实际顺序读——段落和表格在文档里怎么交错
+就怎么处理，不能先把所有段落读完再读表格，否则顺序一乱、引用定位全错。
+DOCX 没有可靠的页码，引用定位用段落号和表格行号，不伪造页码。
+标题靠样式名识别（"Heading 1" 或 "标题 1"），第一个一级标题当文档标题。
 """
 
 from __future__ import annotations
@@ -23,7 +25,8 @@ HEADING_STYLE_RE = re.compile(r"^(?:Heading|标题)\s*(\d)", re.IGNORECASE)
 
 
 def parse_docx(payload: bytes, title: str, settings: Settings) -> ParsedDocument:
-    check_zip_expansion(payload, settings)
+    """主循环：段落和表格按 XML 顺序处理，各自成块。"""
+    check_zip_expansion(payload, settings)  # 先防 zip 炸弹
     document = _open(payload)
     blocks: list[TextBlock] = []
     table_no = 0
@@ -42,6 +45,7 @@ def parse_docx(payload: bytes, title: str, settings: Settings) -> ParsedDocument
 
 
 def _open(payload: bytes) -> Document:
+    """打开 DOCX；python-docx 抛的任何异常都转成可解释的 needs_review。"""
     try:
         return Document(io.BytesIO(payload))
     except Exception as exc:  # noqa: BLE001  任何 python-docx 异常都转为可解释失败
@@ -58,7 +62,7 @@ def _iter_block_items(document: Document):
 
 
 def _paragraph_block(paragraph: Paragraph, block_no: int) -> TextBlock | None:
-    """非空段落成块；空段落不占块号。"""
+    """非空段落成块；空段落不占块号，保证定位连续。"""
     text = paragraph.text.strip()
     if not text:
         return None
@@ -73,7 +77,7 @@ def _paragraph_block(paragraph: Paragraph, block_no: int) -> TextBlock | None:
 
 
 def _table_blocks(table: Table, table_no: int, first_block_no: int) -> list[TextBlock]:
-    """表格逐行成块（首行为表头）；空表不产块但仍占用表格编号。"""
+    """表格逐行成块（首行是表头）；空表不产块但仍占用表格编号。"""
     rows = table.rows
     if not rows:
         return []
@@ -82,7 +86,7 @@ def _table_blocks(table: Table, table_no: int, first_block_no: int) -> list[Text
     for row_no, row in enumerate(rows[1:], start=1):
         cells = [cell.text.strip() for cell in row.cells]
         if not any(cells):
-            continue
+            continue  # 整行空白单元格跳过
         block_no = first_block_no + len(blocks)
         blocks.append(
             TextBlock(
@@ -99,6 +103,7 @@ def _table_blocks(table: Table, table_no: int, first_block_no: int) -> list[Text
 
 
 def _heading_level(paragraph: Paragraph) -> int | None:
+    """从样式名提取标题层级（Heading 2 / 标题 2 都算 2 级），最深算到 6 级。"""
     style = paragraph.style
     if style is None:
         return None
