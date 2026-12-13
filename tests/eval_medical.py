@@ -177,6 +177,15 @@ def login(base: str, username: str, password: str) -> Client:
 # ---------------------------------------------------------------- ingest
 
 def cmd_ingest(args) -> None:
+    """建库上传语料（其余评测的前置步骤）。
+
+    输入：tests/data/medical/kb/{cmedqa,huatuo}/ 下的分片 md。
+    流程：登录 → 查找/创建评测知识库（优先复用同名活库；软删永久占名，
+          创建撞名时依次试 -r2..-r9 后缀）→ 逐片 POST /kbs/{kb_id}/documents
+          触发索引 → 轮询 /jobs/{jid} 等全部收敛。
+    输出：kb_id 写入 .kb_state.json，供 retrieve/qa/mcq/preference/ragas 取用。
+    调试：--max-files 只上传前 N 片，做小规模冒烟。
+    """
     client = login(args.base, args.username, args.password)
     state = load_state()
     kbs = client.get("/kbs").get("items", [])
@@ -252,6 +261,16 @@ def ranked_hit_lists(resp: dict) -> list[list[str]]:
 
 
 def cmd_retrieve(args) -> None:
+    """检索轨评测：真实 /retrieval/debug 管线，算 P/R/F1@{1,3,5,10} + MRR@10。
+
+    数据：cmedqa 用 qrels 金标文档集（多金标，P/R/F1 三者才真正分离）；
+          huatuo 无 qrels，退化为"金标答案文本包含"判定（单金标）。
+    判定：只取 evidence 通道（见 ranked_hit_lists），norm 归一后与金标双向包含；
+          best_rank 记首个命中的名次，MRR@10 取其倒数均值。
+    附加：vector 通道 Top1 余弦均值 cosine_top1_mean，仅观察向量召回置信度。
+    输出：stdout 摘要 + results/retrieval_{source}.json（summary+details）
+          + 工程指标（system_perf.json）。
+    """
     client = login(args.base, args.username, args.password)
     state = load_state()
     kb_id = state.get(f"{args.source}_kb_id")
@@ -424,6 +443,16 @@ def cosine(a: list[float], b: list[float]) -> float:
 
 
 def cmd_qa(args) -> None:
+    """开放问答轨端到端评测：huatuo 测试集走真实 /qa，LLM judge 打分。
+
+    评分：JUDGE_PROMPT 让裁判给二元分 score（1/0.5/0）+ DIM5 五维 0-5 分；
+          裁判输出解析失败计 0 并累加 judge_parse_fail，不击穿整轨。
+    附加：答案-金标余弦相似度 cosine_gold（论文式客观指标，与主观 judge 分
+          互为印证），embedding 批量向量化，失败只记录不致命。
+    开关：--no-judge 只跑系统回答不评分；--no-cosine 跳过余弦。
+    输出：results/qa_open.jsonl（逐题明细）+ results/qa_summary.json
+          （mean_score / dim_means_0_5 / cosine_gold_mean）+ 工程指标。
+    """
     client = login(args.base, args.username, args.password)
     kb_id = load_state().get("huatuo_kb_id")
     if not kb_id:
@@ -491,6 +520,15 @@ def cmd_qa(args) -> None:
 # ---------------------------------------------------------------- mcq
 
 def cmd_mcq(args) -> None:
+    """选择题轨评测：CMMLU 医学子集走 /qa，统计选项准确率。
+
+    作答：题干与选项拼进问题，要求先给唯一字母再说明理由；
+          --kb-source none 时不传 kb_id，即裸模型直答基线，对照 RAG 增益。
+    判分：两级正则抽取（先找"答案 X"显式表述，再退化为文中首个 A/B/C/D），
+          抽取不到计答错；correct[subject] 按科目累加 [对, 总]。
+    输出：results/mcq.jsonl 逐题明细；summary 仅打印 stdout 不落盘，
+          由 app/api/eval.py 从明细重算并额外披露"给出选项者"口径。
+    """
     client = login(args.base, args.username, args.password)
     state = load_state()
     kb_id = state.get(f"{args.kb_source}_kb_id") if args.kb_source != "none" else None
@@ -553,7 +591,15 @@ DIM6 = DIM5 + ("综合",)
 
 
 def cmd_preference(args) -> None:
-    """借鉴论文第 4 章主观实验：RAG 全管线 vs 同底座裸模型，盲评分维胜出率。"""
+    """盲评胜出率（借鉴论文第 4 章主观实验表 4-4~4-6）：
+    本系统 RAG 全管线回答 vs 同底座裸模型直答，裁判逐维选优。
+
+    采样：与 qa 轨同 seed 同子集，保证两轨题目可比。
+    去偏：每对回答随机交换左右位次（swapped），裁判输出"一/二/tie"后还原归属。
+    计票：DIM6（五维+综合）分别累加 rag/bare/tie，winrate_pct 按全部样本占比，
+          解析失败计入 judge_parse_fail 不投票。
+    输出：results/preference_summary.json + results/preference.jsonl 逐题明细。
+    """
     client = login(args.base, args.username, args.password)
     kb_id = load_state().get("huatuo_kb_id")
     if not kb_id:
@@ -676,6 +722,16 @@ def _ragas_models():
 
 
 def cmd_ragas(args) -> None:
+    """RAGAS 指标化评测：faithfulness / answer_relevancy /
+    context_precision / context_recall 四指标。
+
+    样本采集（--source huatuo，真实管线）：逐题调 /retrieval/debug 取 evidence
+    作上下文、调 /qa 取回答，金标答案作 reference；重试后仍失败的样本跳过并计数。
+    自检模式（--source synthetic）：金标答案同时充当上下文与回答，四项应接近
+    满分，只验证模型/端点配置而非系统能力，不需要后端。
+    输出：stdout 逐样本得分表 + results/ragas_summary.json（各指标列均值）
+          + results/ragas_details.json（逐样本明细）。
+    """
     import warnings
 
     warnings.filterwarnings("ignore", category=DeprecationWarning)
