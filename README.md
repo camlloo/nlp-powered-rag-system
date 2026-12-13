@@ -336,17 +336,17 @@ Authorization: Bearer <access_token>
 nlp-powered-rag-system/
 ├── app/
 │   ├── main.py              # API 入口与前端静态文件托管
-│   ├── api/                 # 业务路由与管理接口（含 eval.py 评测聚合）
-│   ├── core/                # 配置、认证、日志和错误处理
-│   ├── db/                  # ORM、数据库会话与上传状态表
-│   ├── storage.py           # MinIO 对象存储适配
-│   ├── parsers/             # TXT、Markdown、DOCX、PDF 解析
-│   ├── nlp/                 # 清洗、分句、分词、关键词与切块
-│   ├── indexing/            # 索引快照、缓存与清理
+│   ├── api/                 # 业务路由与管理接口（admin/、qa/ 子包；eval.py 评测聚合）
+│   ├── core/                # 配置、认证、可见性规则、日志和错误处理
+│   ├── db/                  # ORM（models/）、会话、行锁、修订号与上传状态表
+│   ├── storage/             # MinIO 对象存储（key 规则、客户端封装、错误）
+│   ├── parsers/             # TXT、Markdown、DOCX、PDF 解析与上传入口
+│   ├── nlp/                 # 清洗、分句、分词、关键词、切块（chunker+packer）
+│   ├── indexing/            # 上传协议、快照构建/发布、缓存、任务租约与清理
 │   ├── retrieval/           # 双路召回、融合、重排与证据选择
-│   ├── generation/          # 上下文、回答生成、引用校验与审计
+│   ├── generation/          # 上下文、回答生成、流式事件、引用校验与审计
 │   ├── gateways/            # 模型调用、重试、预算和 Mock 实现
-│   └── workers/             # 后台任务领取、执行与租约管理
+│   └── workers/             # 后台任务领取、执行与恢复
 ├── scripts/
 │   └── init_db.py           # 首次部署初始化（扩展 / 建表 / 建桶）
 ├── frontend/

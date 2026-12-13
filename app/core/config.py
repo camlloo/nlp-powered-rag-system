@@ -1,7 +1,7 @@
 """应用配置：pydantic-settings 加载 .env，启动时强校验关键参数。
 
-实现文档 §5.4：DDL 固定 1024 维，应用必须在启动时校验 EMBEDDING_DIM=1024，
-改变维度应迁移到新向量表并调整约束，不允许只改环境变量。
+向量维度由建表约束固定为 1024，应用必须在启动时校验 EMBEDDING_DIM；
+要改维度应迁移到新向量表并调整约束，不允许只改环境变量。
 """
 
 from functools import lru_cache
@@ -10,10 +10,7 @@ from urllib.parse import quote
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# 实现文档附录 A：DDL 与启动校验共同固定维度
 REQUIRED_EMBEDDING_DIM = 1024
-
-# 首期仅支持路径 A（应用层精确检索）；pgvector_index 为 B 路径预留
 SUPPORTED_VECTOR_BACKENDS = {"application_exact", "pgvector_index"}
 
 
@@ -34,7 +31,7 @@ class Settings(BaseSettings):
     # 评测结果目录（tests/eval_medical.py 产物，管理端可视化只读聚合）
     eval_results_dir: str = "tests/data/medical/results"
 
-    # PostgreSQL：开发环境单账号直连；生产部署时再按实现文档 §11 分权
+    # PostgreSQL：开发环境单账号直连
     pg_host: str = "127.0.0.1"
     pg_port: int = 5433
     pg_database: str = "nlp_rag"
@@ -57,7 +54,7 @@ class Settings(BaseSettings):
     model_timeout_seconds: float = 30.0
     vector_backend: str = "application_exact"
 
-    # 模型网关：重试/预算/输入预算/缓存（实现文档 §6.2；SDK 重试关闭，网关统一控制）
+    # 模型网关：重试 / 预算 / 输入上限 / 缓存（SDK 重试关闭，由网关统一控制）
     retry_max_attempts: int = 3
     retry_base_delay_seconds: float = 0.5
     retry_max_delay_seconds: float = 8.0
@@ -67,23 +64,22 @@ class Settings(BaseSettings):
     chat_max_output_tokens: int = 1200
     vector_cache_max_entries: int = 10000
 
-    # MinIO 原始文件存储：密钥须通过环境变量或部署配置提供。
+    # MinIO 原始文件存储：密钥须通过环境变量或部署配置提供
     minio_endpoint: str = "127.0.0.1:9000"
     minio_bucket: str = "nlprag"
     minio_access_key: str = "admin"
     minio_secret_key: str = Field(default="", repr=False)
     minio_secure: bool = False
 
-    # 索引与 worker（实现文档 §5.2/§9.4/§13.1）
-    storage_dir: str = "data"  # 旧配置；迁移期间保留字段，不作为对象存储回退
+    # 索引与 worker
     worker_lease_seconds: int = 300
     worker_poll_interval_seconds: float = 2.0
-    index_cache_budget_mb: int = 256  # 单进程索引缓存起始预算（向量+文本+词项）
+    index_cache_budget_mb: int = 256  # 单进程索引缓存预算（向量 + 文本 + 词项）
 
-    # 检索（实现文档 §7；阈值除 BM25/RRF 文献初值外均为占位，M8 用开发集校准）
+    # 检索：阈值除 BM25/RRF 文献初值外均为占位，待用开发集校准
     bm25_k1: float = 1.5
     bm25_b: float = 0.75
-    channel_top_k: int = 50  # 双路各自独立取 Top50（§7.3 红线：向量独立全库召回）
+    channel_top_k: int = 50  # 双路各自独立取 Top50（向量独立全库召回）
     rerank_top_k: int = 30  # 融合后进入规则重排的条数
     mmr_lambda: float = 0.75
     evidence_max_blocks: int = 6  # 证据 4-6 块，top_k 与此取小
@@ -91,11 +87,11 @@ class Settings(BaseSettings):
     retrieval_question_max_chars: int = 2000  # 超限 422，不静默截断
     history_max_rounds: int = 3
 
-    # 生成上下文预算（实现文档 §8.1：项目预算，非模型上下文上限；token 按 UTF-8 字节保守估算）
+    # 生成上下文预算：项目预算而非模型上限，token 按 UTF-8 字节保守估算
     context_evidence_budget_tokens: int = 6000
     context_history_budget_tokens: int = 1500
 
-    # 物理清理（实现文档 §5.3：软删除与旧快照按保留策略异步物理清除）
+    # 物理清理：软删除与旧快照按保留期异步清除
     cleanup_retention_hours: int = 24
 
     chunk_max_chars: int = 700
@@ -103,10 +99,9 @@ class Settings(BaseSettings):
     chunk_hard_max_chars: int = 1000
     chunk_min_chars: int = 120
     max_upload_bytes: int = 20 * 1024 * 1024
-    # 向量输入前缀（文档标题+标题路径）长度上限（实现文档 §4.5/§6.1）
-    embedding_title_prefix_chars: int = 100
+    embedding_title_prefix_chars: int = 100  # 向量输入前缀（文档标题 + 标题路径）上限
 
-    # 解析限制与回退（实现文档 §4.1）；解析超时 120s 由 worker 层执行
+    # 解析限制与回退；解析超时 120s 由 worker 层执行
     fallback_encoding: str = "gb18030"
     max_pdf_pages: int = 300
     docx_zip_guard_bytes: int = 200 * 1024 * 1024
@@ -164,18 +159,16 @@ class Settings(BaseSettings):
     def model_configured(self) -> bool:
         return bool(self.model_base_url and self.dashscope_api_key)
 
-    def _dsn(self, user: str, password: str) -> str:
-        # safe=""：userinfo 中的空格与特殊字符一律百分号编码
-        return (
-            "postgresql+psycopg://"
-            f"{quote(user, safe='')}:{quote(password, safe='')}"
-            f"@{self.pg_host}:{self.pg_port}/{self.pg_database}"
-        )
-
     @property
     def sync_dsn(self) -> str:
         """应用与迁移共用的 DSN（开发环境单账号）。"""
-        return self._dsn(self.pg_user, self.pg_password)
+        # safe=""：userinfo 中的空格与特殊字符一律百分号编码
+        user = quote(self.pg_user, safe="")
+        password = quote(self.pg_password, safe="")
+        return (
+            f"postgresql+psycopg://{user}:{password}"
+            f"@{self.pg_host}:{self.pg_port}/{self.pg_database}"
+        )
 
 
 @lru_cache

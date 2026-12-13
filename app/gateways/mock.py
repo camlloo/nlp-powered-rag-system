@@ -10,7 +10,8 @@ import hashlib
 import numpy as np
 
 from app.gateways.chat import ChatResult
-from app.gateways.embedding import EmbeddingResult, TokenUsage
+from app.gateways.client import TokenUsage
+from app.gateways.embedding import EmbeddingResult
 
 DEFAULT_MOCK_REPLY = "根据资料 [S1]，员工应在出差结束后 30 日内申请报销。[S1]"
 

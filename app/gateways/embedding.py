@@ -1,44 +1,38 @@
-"""向量模型网关：批量、校验、L2 归一化、缓存与用量记录（实现文档 §6.1/§6.2/§10.1）。
+"""向量模型网关：批量、校验、L2 归一化、缓存与用量记录。
 
 - 批量每次不超过 10 条，按返回项 index 恢复输入顺序，校验缺项/重复；
 - 对每个返回向量校验长度、有限浮点值和非零范数，然后 L2 归一化；
 - 输入预算按 UTF-8 字节数保守校验，禁止静默截断；
-- 缓存键包含租户、模型、维度、输入模板版本与 embedding_input 的 SHA-256，
-  正文相同但标题不同不会复用（键含完整输入文本）。
+- 缓存键包含租户、模型、维度、输入模板版本与输入文本的 SHA-256，
+  正文相同但标题不同不会复用。
 """
 
 from __future__ import annotations
 
 import hashlib
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from openai import AsyncOpenAI
 
 from app.core.config import Settings, get_settings
 from app.gateways.budget import GLOBAL_SCOPE, BudgetTracker
-from app.gateways.errors import (
-    ModelAuthError,
-    ModelInputTooLong,
-    ModelResponseInvalid,
-)
+from app.gateways.client import TokenUsage, build_client
+from app.gateways.errors import ModelInputTooLong, ModelResponseInvalid
 from app.gateways.retry import with_retries
 
-EMBEDDING_BATCH_LIMIT = 10  # 百炼接口单次最多 10 条（实现文档 §2.3）
+EMBEDDING_BATCH_LIMIT = 10  # 百炼接口单次最多 10 条
 INPUT_TEMPLATE_VERSION = "v1"  # 与 nlp.pipeline 的 embedding_input 模板对应
 
-
-@dataclass
-class TokenUsage:
-    prompt_tokens: int = 0
-    total_tokens: int = 0
-
-    def __add__(self, other: TokenUsage) -> TokenUsage:
-        return TokenUsage(
-            prompt_tokens=self.prompt_tokens + other.prompt_tokens,
-            total_tokens=self.total_tokens + other.total_tokens,
-        )
+__all__ = [
+    "EMBEDDING_BATCH_LIMIT",
+    "INPUT_TEMPLATE_VERSION",
+    "EmbeddingGateway",
+    "EmbeddingResult",
+    "TokenUsage",
+    "VectorCache",
+]
 
 
 @dataclass
@@ -48,19 +42,19 @@ class EmbeddingResult:
     cache_hits: int = 0
 
 
-def build_client(settings: Settings) -> AsyncOpenAI:
-    if not settings.model_configured:
-        raise ModelAuthError("MODEL_BASE_URL / DASHSCOPE_API_KEY 未配置")
-    return AsyncOpenAI(
-        api_key=settings.dashscope_api_key,
-        base_url=settings.model_base_url,
-        timeout=settings.model_timeout_seconds,
-        max_retries=0,  # 统一由模型网关控制重试
-    )
+@dataclass
+class _CacheLookup:
+    """一批输入的缓存查询结果：哪些已有向量，哪些需要调用模型。"""
+
+    keys: list[str]  # 与输入一一对应的缓存键
+    texts: dict[str, str] = field(default_factory=dict)  # 去重后的输入：键 → 文本
+    vectors: dict[str, np.ndarray] = field(default_factory=dict)  # 已有向量的键
+    pending: list[str] = field(default_factory=list)  # 未命中缓存、需调用模型的键
+    hits: int = 0
 
 
 class VectorCache:
-    """进程内 LRU 缓存；MySQL 是唯一持久化来源，缓存可随时重建。"""
+    """进程内 LRU 缓存；数据库是唯一持久化来源，缓存可随时重建。"""
 
     def __init__(self, max_entries: int) -> None:
         self._max = max_entries
@@ -77,9 +71,6 @@ class VectorCache:
         self._entries.move_to_end(key)
         while len(self._entries) > self._max:
             self._entries.popitem(last=False)
-
-    def __len__(self) -> int:
-        return len(self._entries)
 
 
 class EmbeddingGateway:
@@ -115,54 +106,12 @@ class EmbeddingGateway:
             return EmbeddingResult(
                 np.empty((0, self._settings.embedding_dim), dtype=np.float32), TokenUsage()
             )
-        for text in texts:
-            if not isinstance(text, str) or not text:
-                raise ValueError("embedding 输入必须为非空字符串")
-            size = len(text.encode("utf-8"))
-            if size > self._settings.embedding_input_max_bytes:
-                raise ModelInputTooLong(
-                    f"输入 {size} 字节超过预算 {self._settings.embedding_input_max_bytes}"
-                )
-
-        keys = [self._cache_key(tenant_id, template_version, t) for t in texts]
-        key_to_text: dict[str, str] = {}
-        pending: list[str] = []  # 未命中缓存的去重键
-        cache_hits = 0
-        key_to_vec: dict[str, np.ndarray] = {}
-        for key, text in zip(keys, texts, strict=True):
-            if key in key_to_text:
-                continue  # 请求内去重
-            key_to_text[key] = text
-            cached = self._cache.get(key)
-            if cached is not None:
-                key_to_vec[key] = cached
-                cache_hits += 1
-            else:
-                pending.append(key)
-
-        if self._budget and pending:
-            estimate = sum(len(key_to_text[k].encode("utf-8")) for k in pending) // 3 + len(pending)
-            self._budget.ensure_within(
-                estimated_tokens=max(1, estimate), scope_id=budget_scope_id
-            )
-
-        usage = TokenUsage()
-        for start in range(0, len(pending), EMBEDDING_BATCH_LIMIT):
-            batch_keys = pending[start : start + EMBEDDING_BATCH_LIMIT]
-            batch_texts = [key_to_text[k] for k in batch_keys]
-            vectors, batch_usage = await with_retries(
-                lambda batch=batch_texts: self._call(batch),
-                settings=self._settings,
-            )
-            usage = usage + batch_usage
-            for key, vec in zip(batch_keys, vectors, strict=True):
-                key_to_vec[key] = vec
-                self._cache.put(key, vec)
-            if self._budget:
-                self._budget.add(tokens=batch_usage.total_tokens, scope_id=budget_scope_id)
-
-        matrix = np.stack([key_to_vec[k] for k in keys]).astype(np.float32)
-        return EmbeddingResult(matrix, usage, cache_hits)
+        self._check_inputs(texts)
+        lookup = self._lookup_cache(texts, tenant_id, template_version)
+        self._reserve_budget(lookup, budget_scope_id)
+        usage = await self._embed_pending(lookup, budget_scope_id)
+        matrix = np.stack([lookup.vectors[k] for k in lookup.keys]).astype(np.float32)
+        return EmbeddingResult(matrix, usage, lookup.hits)
 
     async def embed_query(
         self, text: str, *, tenant_id: int, template_version: str = INPUT_TEMPLATE_VERSION
@@ -173,6 +122,63 @@ class EmbeddingGateway:
         )
         return result.vectors[0]
 
+    # ---------------------------------------------------------------- 步骤
+
+    def _check_inputs(self, texts: list[str]) -> None:
+        limit = self._settings.embedding_input_max_bytes
+        for text in texts:
+            if not isinstance(text, str) or not text:
+                raise ValueError("embedding 输入必须为非空字符串")
+            size = len(text.encode("utf-8"))
+            if size > limit:
+                raise ModelInputTooLong(f"输入 {size} 字节超过预算 {limit}")
+
+    def _lookup_cache(
+        self, texts: list[str], tenant_id: int, template_version: str
+    ) -> _CacheLookup:
+        lookup = _CacheLookup(
+            keys=[self._cache_key(tenant_id, template_version, text) for text in texts]
+        )
+        for key, text in zip(lookup.keys, texts, strict=True):
+            if key in lookup.texts:
+                continue  # 请求内去重
+            lookup.texts[key] = text
+            cached = self._cache.get(key)
+            if cached is None:
+                lookup.pending.append(key)
+            else:
+                lookup.vectors[key] = cached
+                lookup.hits += 1
+        return lookup
+
+    def _reserve_budget(self, lookup: _CacheLookup, budget_scope_id: str) -> None:
+        """调用前按 UTF-8 字节数 / 3 粗估 token，检查预算；只对未命中的输入计。"""
+        if not self._budget or not lookup.pending:
+            return
+        size = sum(len(lookup.texts[k].encode("utf-8")) for k in lookup.pending)
+        estimate = size // 3 + len(lookup.pending)
+        self._budget.ensure_within(estimated_tokens=max(1, estimate), scope_id=budget_scope_id)
+
+    async def _embed_pending(self, lookup: _CacheLookup, budget_scope_id: str) -> TokenUsage:
+        """未命中的输入分批调用模型，结果写入缓存。"""
+        usage = TokenUsage()
+        for start in range(0, len(lookup.pending), EMBEDDING_BATCH_LIMIT):
+            batch_keys = lookup.pending[start : start + EMBEDDING_BATCH_LIMIT]
+            batch = [lookup.texts[key] for key in batch_keys]
+            vectors, batch_usage = await with_retries(
+                lambda batch=batch: self._call(batch), settings=self._settings
+            )
+            usage = usage + batch_usage
+            for key, vec in zip(batch_keys, vectors, strict=True):
+                lookup.vectors[key] = vec
+                self._cache.put(key, vec)
+            self._charge(batch_usage.total_tokens, budget_scope_id)
+        return usage
+
+    def _charge(self, tokens: int, budget_scope_id: str) -> None:
+        if self._budget:
+            self._budget.add(tokens=tokens, scope_id=budget_scope_id)
+
     def _cache_key(self, tenant_id: int, template_version: str, text: str) -> str:
         raw = (
             f"{tenant_id}|{self._settings.embedding_model}|"
@@ -181,27 +187,28 @@ class EmbeddingGateway:
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     async def _call(self, batch: list[str]) -> tuple[np.ndarray, TokenUsage]:
-        dim = self._settings.embedding_dim
         response = await self._client.embeddings.create(
             model=self._settings.embedding_model,
             input=list(batch),
-            dimensions=dim,
+            dimensions=self._settings.embedding_dim,
             encoding_format="float",
         )
+        # 按返回项 index 恢复输入顺序，索引必须是 0..n-1 的完整排列
         items = sorted(response.data, key=lambda x: x.index)
         indices = [item.index for item in items]
         if indices != list(range(len(batch))):
             raise ModelResponseInvalid(f"embedding 返回索引缺项或重复：{indices}")
-        arr = np.asarray([item.embedding for item in items], dtype=np.float32)
-        if arr.shape != (len(batch), dim):
-            raise ModelResponseInvalid(f"embedding 维度不符：{arr.shape} != ({len(batch)}, {dim})")
-        if not np.isfinite(arr).all():
+        return self._validated_vectors(items, len(batch)), TokenUsage.of(response.usage)
+
+    def _validated_vectors(self, items, count: int) -> np.ndarray:
+        """校验形状、有限值与范数，返回 L2 归一化后的矩阵。"""
+        dim = self._settings.embedding_dim
+        vectors = np.asarray([item.embedding for item in items], dtype=np.float32)
+        if vectors.shape != (count, dim):
+            raise ModelResponseInvalid(f"embedding 维度不符：{vectors.shape} != ({count}, {dim})")
+        if not np.isfinite(vectors).all():
             raise ModelResponseInvalid("embedding 含非有限值")
-        norms = np.linalg.norm(arr, axis=1, keepdims=True)
+        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
         if not np.isfinite(norms).all() or (norms <= 0).any():
             raise ModelResponseInvalid("embedding 范数无效")
-        usage = TokenUsage(
-            prompt_tokens=getattr(response.usage, "prompt_tokens", 0) or 0,
-            total_tokens=getattr(response.usage, "total_tokens", 0) or 0,
-        )
-        return arr / norms, usage
+        return vectors / norms

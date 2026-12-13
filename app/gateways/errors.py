@@ -1,4 +1,4 @@
-"""网关层错误：统一继承 AppError，携带稳定业务码（实现文档 §6.2/§9.4）。
+"""网关层错误：统一继承 AppError，携带稳定业务码。
 
 - EmbeddingUnavailable：查询向量超时/不可用 -> 检索侧降级 BM25 并标识 lexical_only；
 - GenerationUnavailable：生成失败 -> 返回已检索来源，不把错误伪装成答案；
@@ -53,7 +53,7 @@ class ModelResponseInvalid(AppError):
 
 
 class GenerationIncomplete(AppError):
-    """finish_reason 非 stop 或内容为空（§8.3：业务层可重生成一次）。"""
+    """finish_reason 非 stop 或内容为空（业务层可重生成一次）。"""
 
     status_code = 502
     code = "generation_incomplete"

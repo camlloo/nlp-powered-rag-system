@@ -1,4 +1,4 @@
-"""Markdown 解析：按标题/列表/代码块识别结构，保留代码内容（实现文档 §4.1）。
+"""Markdown 解析：按标题 / 列表 / 代码块识别结构，保留代码内容。
 
 轻量行解析，不引入额外依赖；标题级别与标题路径信息供切块递归使用。
 """
@@ -12,95 +12,75 @@ from app.schemas.contracts import ParsedDocument, TextBlock
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 LIST_RE = re.compile(r"^\s*(?:[-*+]|\d+[.、)]|（?\d+）)\s+")
+_FENCES = ("```", "~~~")
 
 
 def parse_markdown(payload: bytes, title: str, settings: Settings) -> ParsedDocument:
-    text = _decode(payload)
+    lines = _decode(payload).splitlines()
     blocks: list[TextBlock] = []
-    block_no = 0
-    first_h1: str | None = None
-
-    lines = text.splitlines()
     i = 0
-    line_no = 0
     while i < len(lines):
-        raw = lines[i]
-        line_no += 1
-        stripped = raw.strip()
-
-        if not stripped:  # 空行
+        stripped = lines[i].strip()
+        if not stripped:
             i += 1
-            continue
-
-        in_fence = stripped.startswith("```") or stripped.startswith("~~~")
-        if in_fence:
-            fence = stripped[:3]
-            code_lines = []
-            start_line = line_no
+        elif stripped.startswith(_FENCES):
+            i = _code_block(lines, i, blocks)
+        elif heading := HEADING_RE.match(stripped):
+            _heading(heading, i, blocks)
             i += 1
-            while i < len(lines) and not lines[i].strip().startswith(fence):
-                line_no += 1
-                code_lines.append(lines[i])
-                i += 1
-            i += 1  # 跳过闭合围栏
-            line_no += 1
-            block_no += 1
-            blocks.append(
-                TextBlock(
-                    block_no=block_no,
-                    kind="code",
-                    text="\n".join(code_lines),
-                    locator={"type": "markdown", "line": start_line},
-                )
-            )
-            continue
+        else:
+            i = _paragraph(lines, i, blocks)
+    first_h1 = next(
+        (block.text for block in blocks if block.kind == "heading" and block.level == 1), None
+    )
+    return ParsedDocument(fmt="markdown", title=first_h1 or title, blocks=blocks)
 
-        heading = HEADING_RE.match(stripped)
-        if heading:
-            level = len(heading.group(1))
-            block_no += 1
-            blocks.append(
-                TextBlock(
-                    block_no=block_no,
-                    kind="heading",
-                    text=heading.group(2),
-                    level=level,
-                    locator={"type": "markdown", "line": line_no},
-                )
-            )
-            if level == 1 and first_h1 is None:
-                first_h1 = heading.group(2)
-            i += 1
-            continue
 
-        # 连续普通行或列表行聚合为一段；列表保留编号（实现文档 §4.5）
-        group: list[str] = [raw.rstrip()]
-        is_list = bool(LIST_RE.match(raw))
-        i += 1
-        while i < len(lines):
-            nxt = lines[i]
-            nxt_stripped = nxt.strip()
-            if not nxt_stripped:
-                break
-            if HEADING_RE.match(nxt_stripped) or nxt_stripped.startswith(("```", "~~~")):
-                break
-            if is_list != bool(LIST_RE.match(nxt)):
-                break
-            line_no += 1
-            group.append(nxt.rstrip())
-            i += 1
-        block_no += 1
-        blocks.append(
-            TextBlock(
-                block_no=block_no,
-                kind="paragraph",
-                text="\n".join(group),
-                locator={"type": "markdown", "line": line_no - len(group) + 1},
-            )
-        )
+def _code_block(lines: list[str], start: int, blocks: list[TextBlock]) -> int:
+    """收集围栏代码块（起始行下标为 start），返回下一行的下标。"""
+    fence = lines[start].strip()[:3]
+    code_lines: list[str] = []
+    end = start + 1
+    while end < len(lines) and not lines[end].strip().startswith(fence):
+        code_lines.append(lines[end])
+        end += 1
+    _add_block(blocks, "code", "\n".join(code_lines), {"type": "markdown", "line": start + 1})
+    return end + 1  # 跳过闭合围栏
 
-    doc_title = first_h1 or title
-    return ParsedDocument(fmt="markdown", title=doc_title, blocks=blocks)
+
+def _heading(match: re.Match, start: int, blocks: list[TextBlock]) -> None:
+    _add_block(
+        blocks, "heading", match.group(2), {"type": "markdown", "line": start + 1},
+        level=len(match.group(1)),
+    )
+
+
+def _paragraph(lines: list[str], start: int, blocks: list[TextBlock]) -> int:
+    """把连续的普通行（或列表行）聚成一段，返回下一行的下标。"""
+    is_list = bool(LIST_RE.match(lines[start]))
+    group = [lines[start].rstrip()]
+    end = start + 1
+    while end < len(lines) and _continues_paragraph(lines[end], is_list):
+        group.append(lines[end].rstrip())
+        end += 1
+    _add_block(blocks, "paragraph", "\n".join(group), {"type": "markdown", "line": start + 1})
+    return end
+
+
+def _continues_paragraph(line: str, is_list: bool) -> bool:
+    """遇到空行、标题或代码围栏，或列表属性改变时，段落结束。"""
+    stripped = line.strip()
+    if not stripped or HEADING_RE.match(stripped) or stripped.startswith(_FENCES):
+        return False
+    return is_list == bool(LIST_RE.match(line))
+
+
+def _add_block(
+    blocks: list[TextBlock], kind: str, text: str, locator: dict, level: int | None = None
+) -> None:
+    blocks.append(
+        TextBlock(block_no=len(blocks) + 1, kind=kind, text=text, level=level, locator=locator)
+    )
 
 
 def _decode(payload: bytes) -> str:

@@ -1,8 +1,8 @@
-"""关键词抽取：对已生成的 tokens 计算 TF-IDF（实现文档 §4.4）。
+"""关键词抽取：对已生成的 tokens 计算 TF-IDF。
 
 - 不使用 jieba.analyse 组件（默认分词会重新启用 HMM）；
-- 每块 5 至 8 个关键词；
-- 领域 IDF 首期从当前文档集合统计，M4 起可注入已发布知识库的版本化 IDF；
+- 每块最多 MAX_KEYWORDS 个关键词；
+- IDF 取自当前文档集合，后续可替换为已发布知识库的版本化 IDF；
 - IDF 口径与 BM25 一致：log(1 + (N - df + 0.5) / (df + 0.5))。
 """
 
@@ -11,7 +11,6 @@ from __future__ import annotations
 import math
 from collections import Counter
 
-MIN_KEYWORDS = 5
 MAX_KEYWORDS = 8
 
 
@@ -44,7 +43,4 @@ def top_keywords(tokens: list[str], idf: dict[str, float]) -> list[str]:
     ]
     # 确定性排序：分数降序，同分按词项字典序
     scored.sort(key=lambda pair: (-pair[0], pair[1]))
-    limit = min(MAX_KEYWORDS, max(MIN_KEYWORDS, 0))
-    unique = len({t for _, t in scored})
-    limit = min(MAX_KEYWORDS, unique) if unique >= MIN_KEYWORDS else unique
-    return [term for _, term in scored[:limit]]
+    return [term for _, term in scored[:MAX_KEYWORDS]]

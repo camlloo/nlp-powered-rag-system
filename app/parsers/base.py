@@ -1,6 +1,5 @@
-"""解析器公共基础：格式识别（扩展名+MIME+文件签名三重校验）与错误类型。
+"""解析器公共基础：格式识别（扩展名 + MIME + 文件签名三重校验）与解析限制。
 
-实现文档 §4.1：上传采用扩展名、MIME 类型和文件签名组合校验；
 解析限制（大小、页数、压缩展开）在此统一执行。
 """
 
@@ -14,15 +13,10 @@ from app.core.config import Settings
 from app.core.errors import PayloadTooLarge, UnsupportedFormat
 from app.schemas.contracts import DocFormat
 
-# 错误类型由 app.core.errors 统一定义（即 API 错误面）：
-# UnsupportedFormat -> 422 unsupported_format
-# PayloadTooLarge   -> 413 payload_too_large
-# NeedsReview       -> 422 needs_review
-
 PDF_MAGIC = b"%PDF-"
 ZIP_MAGIC = b"PK\x03\x04"
 
-# 扩展名 -> 候选格式
+# 扩展名 -> 唯一确定的格式
 EXT_FORMATS: dict[str, DocFormat] = {
     ".txt": "txt",
     ".md": "markdown",
@@ -31,8 +25,8 @@ EXT_FORMATS: dict[str, DocFormat] = {
     ".pdf": "pdf",
 }
 
-# 常见 MIME -> 候选格式（宽松匹配：未知 MIME 时以扩展名+签名为准）
-MIME_FORMATS: dict[str, DocFormat] = {
+# 常见 MIME -> 候选格式（宽松匹配：未知 MIME 时以扩展名 + 签名为准）
+MIME_FORMATS: dict[str, DocFormat | None] = {
     "text/plain": "txt",
     "text/markdown": "markdown",
     "text/x-markdown": "markdown",
@@ -48,13 +42,22 @@ def detect_format(filename: str, content_type: str | None, payload: bytes) -> Do
     ext_fmt = EXT_FORMATS.get(ext)
     if ext_fmt is None:
         raise UnsupportedFormat(f"不支持的扩展名：{ext or '(无)'}")
+    _check_mime(content_type, ext, ext_fmt)
+    _check_signature(payload, ext_fmt)
+    return ext_fmt
 
+
+def _check_mime(content_type: str | None, ext: str, ext_fmt: DocFormat) -> None:
+    """MIME 与扩展名同为已知格式但相互冲突时拒绝（txt / markdown 视作同族文本）。"""
     mime_fmt = MIME_FORMATS.get((content_type or "").split(";")[0].strip().lower())
-    if mime_fmt is not None and ext_fmt in ("txt", "markdown", "docx", "pdf"):
-        # MIME 与扩展名同为已知格式但相互冲突时拒绝（txt/markdown 视作同族文本）
-        if {mime_fmt, ext_fmt} - {"txt", "markdown"} and mime_fmt != ext_fmt:
-            raise UnsupportedFormat(f"MIME 类型与扩展名不一致：{content_type} vs {ext}")
+    if mime_fmt is None or mime_fmt == ext_fmt:
+        return
+    if {mime_fmt, ext_fmt} - {"txt", "markdown"}:
+        raise UnsupportedFormat(f"MIME 类型与扩展名不一致：{content_type} vs {ext}")
 
+
+def _check_signature(payload: bytes, ext_fmt: DocFormat) -> None:
+    """文件签名必须与扩展名相符；文本文件不得带可执行文档签名。"""
     head = payload[:8]
     if ext_fmt == "pdf":
         if not head.startswith(PDF_MAGIC):
@@ -64,10 +67,8 @@ def detect_format(filename: str, content_type: str | None, payload: bytes) -> Do
             raise UnsupportedFormat("文件签名与 DOCX 不符")
         if not _is_docx_zip(payload):
             raise UnsupportedFormat("ZIP 内容不是有效的 DOCX（缺少 word/document.xml）")
-    else:
-        if head.startswith(PDF_MAGIC) or head.startswith(ZIP_MAGIC):
-            raise UnsupportedFormat("文本文件包含可执行文档签名")
-    return ext_fmt
+    elif head.startswith(PDF_MAGIC) or head.startswith(ZIP_MAGIC):
+        raise UnsupportedFormat("文本文件包含可执行文档签名")
 
 
 def _is_docx_zip(payload: bytes) -> bool:

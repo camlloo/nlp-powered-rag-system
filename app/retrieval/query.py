@@ -1,6 +1,6 @@
-"""查询预处理：归一化、同词典分词、实体抽取、受控同义词扩展与指代消解（实现文档 §7.1）。
+"""查询预处理：归一化、同词典分词、实体抽取、受控同义词扩展与指代消解。
 
-- 原始 query 保留供展示；向量输入使用轻量规范化文本（§6.1），
+- 原始 query 保留供展示；向量输入使用轻量规范化文本，
   词项通道使用停用词过滤后的 tokens（与文档同口径）；
 - 同义词表受控且内置（词元粒度），只做有限扩展，不合并不同业务概念；
 - 首期仅支持规则化追问补全：出现明确指代且上一轮有唯一实体时，把该实体
@@ -36,30 +36,33 @@ class QueryPlan:
     clarification_required: bool = False
 
 
+@dataclass(frozen=True)
+class FollowUp:
+    """追问补全的结果：补上唯一实体，或因歧义需要用户澄清；都没有则不处理。"""
+
+    entity: str | None = None
+    ambiguous: bool = False
+
+
 def preprocess(question: str, history: list[dict] | None = None) -> QueryPlan:
     question = question.strip()
     normalized = normalize_search_text(question)
-    terms = content_terms(normalized)
     entities = [(e.type, e.text) for e in extract_entities(question)]
-    terms = _expand_synonyms(terms)
     entities.extend(_dictionary_entities(normalized))
 
-    resolved_entity = _resolve_coreference(question, history)
-    if resolved_entity == "__ambiguous__":
-        return QueryPlan(
-            original=question,
-            normalized=normalized,
-            terms=terms,
-            entities=entities,
-            clarification_required=True,
-        )
-    if resolved_entity:
-        normalized = normalize_search_text(f"{normalized} {resolved_entity}")
-        terms = _expand_synonyms(content_terms(normalized))
-        entities.append(("coref", resolved_entity))
-    return QueryPlan(
-        original=question, normalized=normalized, terms=terms, entities=entities
+    follow_up = _resolve_follow_up(question, history)
+    plan = QueryPlan(
+        original=question,
+        normalized=normalized,
+        terms=_expand_synonyms(content_terms(normalized)),
+        entities=entities,
+        clarification_required=follow_up.ambiguous,
     )
+    if follow_up.entity:
+        plan.normalized = normalize_search_text(f"{normalized} {follow_up.entity}")
+        plan.terms = _expand_synonyms(content_terms(plan.normalized))
+        plan.entities.append(("coref", follow_up.entity))
+    return plan
 
 
 def _expand_synonyms(terms: list[str]) -> list[str]:
@@ -83,12 +86,12 @@ def _dictionary_entities(text: str) -> list[tuple[str, str]]:
     return [(e.type, e.text) for e in dictionary_entities(text)]
 
 
-def _resolve_coreference(question: str, history: list[dict] | None) -> str | None:
-    """返回需追加的实体文本；"__ambiguous__" 表示需澄清；None 表示无需处理。"""
+def _resolve_follow_up(question: str, history: list[dict] | None) -> FollowUp:
+    """问题里出现指代词时，从上一轮回答里找唯一实体补全；找不到或有歧义则需澄清。"""
     if not any(marker in question for marker in COREFERENCE_MARKERS):
-        return None
+        return FollowUp()
     if not history:
-        return "__ambiguous__"
+        return FollowUp(ambiguous=True)
     last = history[-1].get("content", "")
     unique: dict[str, None] = {}
     for entity in extract_entities(last):
@@ -96,5 +99,5 @@ def _resolve_coreference(question: str, history: list[dict] | None) -> str | Non
     for _, text in _dictionary_entities(last):
         unique.setdefault(text, None)
     if len(unique) == 1:
-        return next(iter(unique))
-    return "__ambiguous__"  # 零个或多个实体：歧义，需澄清
+        return FollowUp(entity=next(iter(unique)))
+    return FollowUp(ambiguous=True)  # 零个或多个实体：歧义，需澄清

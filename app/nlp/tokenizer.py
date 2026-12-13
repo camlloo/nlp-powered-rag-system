@@ -1,4 +1,4 @@
-"""分词与词项：jieba 词典模式，统一关闭 HMM（实现文档 §1.3/§4.3）。
+"""分词与词项：jieba 词典模式，统一关闭 HMM。
 
 - 业务词典来自 resources/dictionaries/，停用词来自 resources/stopwords/；
 - 停用词仅影响关键词与 BM25 词项，不删除向量输入或答案展示文本中的词语；
@@ -19,7 +19,7 @@ RESOURCES_DIR = Path("resources")
 DICT_DIR = RESOURCES_DIR / "dictionaries"
 STOPWORDS_DIR = RESOURCES_DIR / "stopwords"
 
-# 受保护的否定/条件词：即使出现在停用词文件中也必须保留（实现文档 §4.3）
+# 受保护的否定/条件词：即使出现在停用词文件中也必须保留
 PROTECTED_WORDS = frozenset(
     {
         "不", "未", "无", "禁止", "不得", "不应", "不能", "除外", "除非",

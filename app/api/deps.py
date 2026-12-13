@@ -1,7 +1,7 @@
 """路由依赖项：数据库会话、认证主体与统一授权校验点。
 
-实现文档 §5.3：授权校验点是预留接口——后期以 JWT RBAC 启用时，
-只在本模块内实现成员与角色判断，业务模块与路由不改动。
+后期以 JWT RBAC 启用成员与角色管理时，只在 ``require_kb_access`` 内实现成员与
+角色判断，业务模块与路由不改动。
 """
 
 from typing import Annotated
@@ -13,8 +13,12 @@ from sqlalchemy.orm import Session
 from app.core.auth import Principal, authenticate, role_at_least
 from app.core.config import Settings, get_settings
 from app.core.errors import Forbidden, NotFound
-from app.db.models import KbCollection
+from app.db.models import KbCollection, KbMember
 from app.db.session import get_session
+from app.gateways.factory import get_chat_gateway, get_embedding_gateway
+from app.generation.service import QaService
+from app.indexing.cache import get_index_cache
+from app.retrieval.service import RetrievalService
 
 SessionDep = Annotated[Session, Depends(get_session)]
 SettingsDep = Annotated[Settings, Depends(get_settings)]
@@ -42,11 +46,8 @@ def require_kb_access(
 ) -> KbCollection:
     """统一授权校验点（RBAC）：存在性 + 成员资格 + 角色门槛。
 
-    404 按策略隐藏存在性，403 表示是成员但角色不足（实现文档 §9.4）；
-    管理员旁路。后期 JWT 换签发方，此校验点不变。
+    404 按策略隐藏存在性，403 表示是成员但角色不足；管理员旁路。
     """
-    from app.db.models import KbMember
-
     kb = session.scalar(
         select(KbCollection).where(
             KbCollection.id == kb_id,
@@ -64,3 +65,13 @@ def require_kb_access(
     if not role_at_least(member.role, min_role):
         raise Forbidden("当前角色权限不足")
     return kb
+
+
+def build_retrieval_service() -> RetrievalService:
+    """检索服务：进程内单例的索引缓存与向量网关。"""
+    return RetrievalService(get_index_cache(), get_embedding_gateway(), get_settings())
+
+
+def build_qa_service() -> QaService:
+    """问答服务：在检索服务之上接入生成模型。"""
+    return QaService(retrieval=build_retrieval_service(), chat=get_chat_gateway())

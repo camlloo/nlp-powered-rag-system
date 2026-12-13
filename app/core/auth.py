@@ -1,20 +1,25 @@
-"""认证与授权核心：用户口令（scrypt）、JWT 签发、访问主体。
+"""认证与授权核心：口令哈希、JWT 签发与校验、访问主体。
 
-- 用户体系：/auth/login 签发 JWT（HS256，7 天）；
-- Principal 携带组织标签，供检索级可见性过滤使用；
+- 用户口令使用 scrypt；``/auth/login`` 签发 JWT（HS256）。
+- Principal 携带组织标签，供检索级可见性过滤使用（见 app/core/visibility.py）。
 - RBAC 角色（kb_member.role）：owner > editor > viewer。
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import hmac
 import secrets
 from dataclasses import dataclass, field
 
 import jwt
+from sqlalchemy import select
 
 from app.core.config import Settings, get_settings
+from app.core.errors import ServiceUnavailable, Unauthorized
+from app.db import session as db_session
+from app.db.models import AppUser, OrgTag, UserOrgTag
 
 ROLE_ORDER = {"viewer": 0, "editor": 1, "owner": 2}
 
@@ -43,8 +48,7 @@ def verify_password(password: str, stored: str) -> bool:
 
 
 def _jwt_signing_key(settings: Settings) -> str:
-    from app.core.errors import ServiceUnavailable
-
+    """优先 JWT_SECRET；未配置时由 API_TOKEN 派生；两者都是占位值则拒绝签发。"""
     if settings.jwt_secret and settings.jwt_secret != "dev-jwt-secret-change-me":
         return settings.jwt_secret
     if settings.api_token and settings.api_token != "change-me":
@@ -55,8 +59,6 @@ def _jwt_signing_key(settings: Settings) -> str:
 
 
 def issue_jwt(user_id: int, username: str, settings: Settings) -> str:
-    import datetime as dt
-
     payload = {
         "sub": str(user_id),
         "username": username,
@@ -83,37 +85,14 @@ class Principal:
 
 def authenticate(request) -> Principal:
     """校验 JWT，并从数据库读取账号及最新权限。"""
-    import jwt as pyjwt
-
-    from app.core.errors import Unauthorized
-    from app.db.models import AppUser, OrgTag, UserOrgTag
-    from app.db.session import SessionLocal
-
     settings = get_settings()
-
-    auth_header = request.headers.get("authorization", "")
-    token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else None
-    if not token:
-        raise Unauthorized()
-
-    try:
-        payload = pyjwt.decode(
-            token, _jwt_signing_key(settings), algorithms=["HS256"],
-            options={"require": ["sub", "exp"]},
-        )
-        user_id = int(payload["sub"])
-        if user_id <= 0 or user_id > 2**63 - 1:
-            raise ValueError("用户 ID 无效")
-    except (pyjwt.PyJWTError, ValueError, TypeError) as exc:
-        raise Unauthorized("访问令牌无效或已过期") from exc
-
-    with SessionLocal() as session:
+    user_id = _user_id_from_token(request, settings)
+    with db_session.SessionLocal() as session:
         user = session.get(AppUser, user_id)
         if user is None:
             raise Unauthorized("用户不存在")
         org_rows = session.execute(
-            __import__("sqlalchemy")
-            .select(OrgTag.id, OrgTag.name)
+            select(OrgTag.id, OrgTag.name)
             .join(UserOrgTag, UserOrgTag.org_tag_id == OrgTag.id)
             .where(UserOrgTag.user_id == user.id)
         ).all()
@@ -125,3 +104,22 @@ def authenticate(request) -> Principal:
         org_tag_ids={row[0] for row in org_rows},
         org_tag_names=[row[1] for row in org_rows],
     )
+
+
+def _user_id_from_token(request, settings: Settings) -> int:
+    """取出 Bearer 令牌中的用户 ID；令牌无效或过期统一报 401。"""
+    auth_header = request.headers.get("authorization", "")
+    token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else None
+    if not token:
+        raise Unauthorized()
+    try:
+        payload = jwt.decode(
+            token, _jwt_signing_key(settings), algorithms=["HS256"],
+            options={"require": ["sub", "exp"]},
+        )
+        user_id = int(payload["sub"])
+        if user_id <= 0 or user_id > 2**63 - 1:
+            raise ValueError("用户 ID 无效")
+    except (jwt.PyJWTError, ValueError, TypeError) as exc:
+        raise Unauthorized("访问令牌无效或已过期") from exc
+    return user_id

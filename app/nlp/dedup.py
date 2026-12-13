@@ -1,4 +1,4 @@
-"""去重：文件级 SHA-256、块级规范化文本哈希、字符 5-gram Jaccard 近重复（实现文档 §4.4）。
+"""去重：块级规范化文本哈希、字符 5-gram Jaccard 近重复。
 
 近重复仅生成候选，阈值初始 0.9 须经样本验证；涉及金额、日期、否定词、
 版本或例外条件变化的文本不得按近重复直接丢弃。
@@ -20,10 +20,6 @@ _NEGATION_WORDS = (
 )
 
 
-def file_sha256(payload: bytes) -> str:
-    return hashlib.sha256(payload).hexdigest()
-
-
 def text_sha256(text: str) -> bytes:
     """块级规范化文本哈希（与 kb_chunk.input_sha256 同为 BYTEA 口径）。"""
     return hashlib.sha256(text.encode("utf-8")).digest()
@@ -40,10 +36,6 @@ def jaccard(a: set[str], b: set[str]) -> float:
     if not a or not b:
         return 0.0
     return len(a & b) / len(a | b)
-
-
-def five_gram_jaccard(a: str, b: str) -> float:
-    return jaccard(char_ngrams(a), char_ngrams(b))
 
 
 def is_protected_difference(text_a: str, text_b: str) -> bool:

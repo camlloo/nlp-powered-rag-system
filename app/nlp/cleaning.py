@@ -1,4 +1,4 @@
-"""文本清洗：展示文本与检索文本双表示（实现文档 §4.2）。
+"""文本清洗：展示文本与检索文本双表示。
 
 - 展示文本（content）：尽量保留标点、换行、编号和数值；
 - 检索文本（search_text）：NFKC、空白归一化、英文大小写归一化；
@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections import Counter
 
-from app.schemas.contracts import ParsedDocument
+from app.schemas.contracts import ParsedDocument, TextBlock
 
 _SPACE_RE = re.compile(r"[ \t\f\v]+")
 _BLANK_RE = re.compile(r"\n{3,}")
@@ -20,8 +21,9 @@ _BLANK_RE = re.compile(r"\n{3,}")
 # 句点前无空白则不匹配，因此省略号 "..." 与编号 "1." "1.2.3" 不受影响。
 _DOT_LEADER_RE = re.compile(r"(?:[ \t]+\.)+[ \t]*")
 
-# 页眉页脚判定：短行（≤40 字符）、去空白后比较
+# 页眉页脚判定：短行（≤40 字符）、去空白后比较，在至少 60% 的页面上重复
 _HEADER_LINE_MAX = 40
+_HEADER_RATIO = 0.6
 
 
 def fold_pdf_noise(text: str) -> str:
@@ -53,10 +55,8 @@ def clean_display_text(text: str) -> str:
     for ch in text:
         if ch in ("\n", "\t"):
             kept.append(ch)
-            continue
-        if unicodedata.category(ch) in ("Cc", "Cf"):
-            continue
-        kept.append(ch)
+        elif unicodedata.category(ch) not in ("Cc", "Cf"):
+            kept.append(ch)
     return "".join(kept).strip()
 
 
@@ -66,52 +66,48 @@ def remove_repeated_page_lines(parsed: ParsedDocument) -> list[str]:
     仅对 PDF 生效：至少 3 页且在 60% 以上页面的相同位置（首行/末行）出现
     的相似短行才标为候选；不得仅因句子重复就删除正文中的重复行。
     """
-    if parsed.fmt != "pdf" or not parsed.blocks:
+    if parsed.fmt != "pdf" or len(parsed.blocks) < 3:
         return []
-
-    page_count = len(parsed.blocks)
-    if page_count < 3:
+    candidates = _repeated_edge_lines(parsed.blocks)
+    if not candidates:
         return []
+    return _strip_edge_lines(parsed.blocks, candidates)
 
-    position_lines: dict[str, dict[str, int]] = {"first": {}, "last": {}}
-    for block in parsed.blocks:
+
+def _repeated_edge_lines(blocks: list[TextBlock]) -> set[tuple[str, str]]:
+    """各页首行/末行里重复出现的短行，返回 (位置, 归一化文本)。"""
+    page_count = len(blocks)
+    counts: dict[str, Counter[str]] = {"first": Counter(), "last": Counter()}
+    for block in blocks:
         lines = [ln.strip() for ln in block.text.splitlines() if ln.strip()]
         if not lines:
             continue
         for position, line in (("first", lines[0]), ("last", lines[-1])):
             if len(line) <= _HEADER_LINE_MAX:
-                key = _normalize_line(line)
-                position_lines[position][key] = position_lines[position].get(key, 0) + 1
+                counts[position][_normalize_line(line)] += 1
+    return {
+        (position, key)
+        for position, counter in counts.items()
+        for key, count in counter.items()
+        if count / page_count >= _HEADER_RATIO
+    }
 
-    threshold = 0.6
-    candidates: set[tuple[str, str]] = set()
-    for position, counter in position_lines.items():
-        for key, count in counter.items():
-            if page_count >= 3 and count / page_count >= threshold:
-                candidates.add((position, key))
 
-    if not candidates:
-        return []
-
+def _strip_edge_lines(blocks: list[TextBlock], candidates: set[tuple[str, str]]) -> list[str]:
+    """按候选位置剔除页眉页脚（原位改写块文本），返回被移除的行。"""
     removed: list[str] = []
-    for block in parsed.blocks:
+    for block in blocks:
         lines = [ln for ln in block.text.splitlines() if ln.strip()]
         if not lines:
             continue
         kept: list[str] = []
-        usable = [i for i, ln in enumerate(lines) if ln.strip()]
         for idx, line in enumerate(lines):
-            if not line.strip():
-                continue
-            position = "first" if idx == usable[0] else ("last" if idx == usable[-1] else "")
+            position = "first" if idx == 0 else "last" if idx == len(lines) - 1 else ""
             if position and (position, _normalize_line(line)) in candidates:
                 removed.append(line.strip())
-                continue
-            kept.append(line)
-        if kept:
-            block.text = "\n".join(kept)
-        else:
-            block.text = ""
+            else:
+                kept.append(line)
+        block.text = "\n".join(kept)
     return removed
 
 

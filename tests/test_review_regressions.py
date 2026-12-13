@@ -47,6 +47,8 @@ from app.gateways.mock import MockEmbeddingGateway
 from app.generation.service import QaService
 from app.indexing.cache import IndexCacheManager, LoadedIndex
 from app.indexing.snapshot import IndexBuilder, RevisionChanged
+from app.indexing.snapshot_manifest import Manifest, create_index_row
+from app.indexing.snapshot_publish import publish_snapshot
 from app.storage import build_object_key, object_uri
 from app.workers.runner import execute_claimed
 
@@ -293,12 +295,11 @@ def test_snapshot_publish_rechecks_permissions(sessions, settings, acl_revision,
         ))
         session.add(_index())
         session.commit()
-    builder = IndexBuilder(sessions, MockEmbeddingGateway(), settings)
     if acl_revision:
         with pytest.raises(RevisionChanged):
-            builder._publish(1, 1, 1, 0)
+            publish_snapshot(sessions, 1, 1, 1, 0)
     else:
-        builder._publish(1, 1, 1, 0)
+        publish_snapshot(sessions, 1, 1, 1, 0)
     with sessions() as session:
         assert session.get(KbIndex, 1).status == expected
         assert session.get(KbCollection, 1).active_index_id == (None if acl_revision else 1)
@@ -310,9 +311,10 @@ def test_snapshot_creation_rejects_stale_permissions(sessions, settings):
             id=1, tenant_id=1, name="main", data_revision=1, acl_revision=1,
         ))
         session.commit()
-    builder = IndexBuilder(sessions, MockEmbeddingGateway(), settings)
     with pytest.raises(RevisionChanged):
-        builder._create_index_row(1, 1, [], 1, 0)
+        create_index_row(
+            sessions, settings, 1, Manifest(revision=1, acl_revision=0, units=[]), 1
+        )
     with sessions() as session:
         assert session.scalars(select(KbIndex)).all() == []
 
@@ -332,7 +334,7 @@ def test_snapshot_manifest_only_includes_current_document_versions(sessions, set
         session.commit()
     builder = IndexBuilder(sessions, MockEmbeddingGateway(), settings)
     monkeypatch.setattr(builder, "_load_verified", lambda *args: b"current content")
-    monkeypatch.setattr(builder, "_validate", lambda *args: None)
+    monkeypatch.setattr("app.indexing.snapshot.validate_snapshot", lambda *args: None)
     monkeypatch.setattr(
         "app.indexing.snapshot.run_pipeline", lambda *args: SimpleNamespace(chunks=[])
     )

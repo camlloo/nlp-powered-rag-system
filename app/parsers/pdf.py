@@ -1,4 +1,4 @@
-"""文本型 PDF 解析：逐页抽取、质量打分（实现文档 §4.1）。
+"""文本型 PDF 解析：逐页抽取、质量打分。
 
 按可读文字比例、异常字符比例和页内文本密度打分；阈值由样本校准，
 低质量文件转 needs_review，不能直接发布索引。扫描件不进入首期范围。
@@ -22,46 +22,60 @@ _BULLET_RE = re.compile(r"^\s*(?:[-*+•·]|\d+[.、)])\s+")
 
 
 def parse_pdf(payload: bytes, title: str, settings: Settings) -> ParsedDocument:
+    page_texts = _extract_pages(payload, settings)
+    # 抽取噪声归一化（点线引导符 / 连续空白）：打分与切块使用同一份折叠后文本
+    page_texts = [fold_pdf_noise(text) for text in page_texts]
+    return ParsedDocument(
+        fmt="pdf",
+        title=title,
+        blocks=[
+            TextBlock(
+                block_no=page_no + 1,
+                kind="paragraph",
+                text=_merge_soft_wraps(raw),
+                locator={"type": "pdf", "page": page_no + 1, "block": 1},
+            )
+            for page_no, raw in enumerate(page_texts)
+            if raw.strip()
+        ],
+        page_count=len(page_texts),
+        quality=_score_pages(page_texts, settings),
+    )
+
+
+def _extract_pages(payload: bytes, settings: Settings) -> list[str]:
+    """逐页抽取原始文本；损坏或加密的 PDF 转为可解释的 needs_review。"""
     try:
         reader = PdfReader(io.BytesIO(payload))
         if reader.is_encrypted:
             raise NeedsReview("PDF 已加密，不支持解析")
         ensure_page_count(len(reader.pages), settings)
-        page_texts: list[str] = []
-        for page in reader.pages:
-            page_texts.append(page.extract_text() or "")
+        return [page.extract_text() or "" for page in reader.pages]
     except NeedsReview:
         raise
-    except Exception as exc:  # noqa: BLE001 损坏的 PDF 统一转为可解释的 needs_review
+    except Exception as exc:  # noqa: BLE001
         raise NeedsReview(f"PDF 读取失败：{exc.__class__.__name__}") from exc
-
-    # 抽取噪声归一化（点线引导符/连续空白）：打分与切块使用同一份折叠后文本
-    page_texts = [fold_pdf_noise(t) for t in page_texts]
-
-    quality = _score_pages(page_texts, settings)
-    blocks = [
-        TextBlock(
-            block_no=page_no + 1,
-            kind="paragraph",
-            text=_merge_soft_wraps(raw),
-            locator={"type": "pdf", "page": page_no + 1, "block": 1},
-        )
-        for page_no, raw in enumerate(page_texts)
-        if raw.strip()
-    ]
-    return ParsedDocument(
-        fmt="pdf",
-        title=title,
-        blocks=blocks,
-        page_count=len(page_texts),
-        quality=quality,
-    )
 
 
 def _score_pages(page_texts: list[str], settings: Settings) -> QualityReport:
-    total = 0
-    readable = 0
-    abnormal = 0
+    total, readable, abnormal = _count_characters(page_texts)
+    non_empty = [t for t in page_texts if t.strip()]
+    min_page_chars = min((len(t.strip()) for t in non_empty), default=0)
+    readable_ratio = readable / total if total else 0.0
+    abnormal_ratio = abnormal / total if total else 1.0
+    reasons = _quality_reasons(readable_ratio, abnormal_ratio, min_page_chars, settings)
+    return QualityReport(
+        readable_ratio=round(readable_ratio, 4),
+        abnormal_char_ratio=round(abnormal_ratio, 4),
+        min_page_chars=min_page_chars,
+        needs_review=bool(reasons),
+        reasons=reasons,
+    )
+
+
+def _count_characters(page_texts: list[str]) -> tuple[int, int, int]:
+    """(字符总数, 可读字符数, 异常字符数)；换行与制表符不计入。"""
+    total = readable = abnormal = 0
     for text in page_texts:
         for ch in text:
             if ch in "\n\t":
@@ -71,11 +85,12 @@ def _score_pages(page_texts: list[str], settings: Settings) -> QualityReport:
                 abnormal += 1
             elif not ch.isspace():
                 readable += 1
-    readable_ratio = readable / total if total else 0.0
-    abnormal_ratio = abnormal / total if total else 1.0
-    non_empty = [t for t in page_texts if t.strip()]
-    min_page_chars = min((len(t.strip()) for t in non_empty), default=0)
+    return total, readable, abnormal
 
+
+def _quality_reasons(
+    readable_ratio: float, abnormal_ratio: float, min_page_chars: int, settings: Settings
+) -> list[str]:
     reasons: list[str] = []
     if readable_ratio < settings.pdf_min_readable_ratio:
         reasons.append(
@@ -87,14 +102,7 @@ def _score_pages(page_texts: list[str], settings: Settings) -> QualityReport:
         )
     if min_page_chars < settings.pdf_min_page_chars:
         reasons.append(f"存在文本密度过低的页面（最少 {min_page_chars} 字符）")
-
-    return QualityReport(
-        readable_ratio=round(readable_ratio, 4),
-        abnormal_char_ratio=round(abnormal_ratio, 4),
-        min_page_chars=min_page_chars,
-        needs_review=bool(reasons),
-        reasons=reasons,
-    )
+    return reasons
 
 
 def _is_abnormal(ch: str) -> bool:
@@ -107,45 +115,38 @@ def _is_abnormal(ch: str) -> bool:
 
 
 def _merge_soft_wraps(raw: str) -> str:
-    """PDF 软换行合并：按句末标点与列表标记判定；连字符按断词/型号区分处理（§4.2）。"""
-    lines = [line.rstrip() for line in raw.splitlines()]
+    """PDF 软换行合并：与上一行是软换行关系则拼接，否则另起一行。"""
     merged: list[str] = []
-    for line in lines:
+    for line in raw.splitlines():
+        line = line.rstrip()
         if not line.strip():
             continue
-        if not merged:
-            merged.append(line)
-            continue
-        prev = merged[-1]
-        if _is_soft_wrap(prev, line):
-            stripped_next = line.lstrip()
-            if prev.endswith("-") and stripped_next:
-                first = stripped_next[0]
-                if first.islower():
-                    merged[-1] = prev[:-1] + stripped_next  # 断词延续：去连字符
-                    continue
-                if first.isdigit() or first.isupper():
-                    merged[-1] = prev + stripped_next  # 型号/编号：保留连字符
-                    continue
-            merged[-1] = (
-                prev + line
-                if (_is_cjk(prev[-1]) or _is_cjk(stripped_next[0]))
-                else f"{prev} {line}"
-            )
+        if merged and _is_soft_wrap(merged[-1], line):
+            merged[-1] = _join_lines(merged[-1], line)
         else:
             merged.append(line)
     return "\n".join(merged)
 
 
 def _is_soft_wrap(prev: str, line: str) -> bool:
-    """上一行不以句末标点/冒号结束，且当前行不是列表项或标题式新行。"""
-    if not prev.strip():
-        return False
+    """上一行不以句末标点 / 冒号结束，且当前行不是列表项。"""
     if _BULLET_RE.match(line):
         return False
-    if prev.rstrip().endswith(("。", "！", "？", "；", "：", "!", "?", ";", ":")):
-        return False
-    return True
+    return not prev.rstrip().endswith(("。", "！", "？", "；", "：", "!", "?", ";", ":"))
+
+
+def _join_lines(prev: str, line: str) -> str:
+    """软换行处的拼接：断词去连字符，型号 / 编号保留连字符，中文之间不加空格。"""
+    stripped_next = line.lstrip()
+    if prev.endswith("-") and stripped_next:
+        first = stripped_next[0]
+        if first.islower():
+            return prev[:-1] + stripped_next  # 断词延续
+        if first.isdigit() or first.isupper():
+            return prev + stripped_next  # 型号 / 编号
+    if _is_cjk(prev[-1]) or _is_cjk(stripped_next[0]):
+        return prev + line
+    return f"{prev} {line}"
 
 
 def _is_cjk(ch: str) -> bool:

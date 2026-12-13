@@ -1,4 +1,4 @@
-"""任务/会话接口：历史对话列表、详情还原与删除（仅本人会话）。
+"""任务 / 会话接口：历史对话列表、详情还原与删除（仅本人会话）。
 
 对话数据不单独存储——qa_request 审计已保存每轮问答，会话只是分组：
 详情接口把审计行还原为前端消息序列（引用带 document_version 供卷宗展示）。
@@ -53,9 +53,7 @@ def list_conversations(
         Conversation.tenant_id == principal.tenant_id,
         Conversation.user_id == principal.user_id,
     ]
-    total = session.scalar(
-        select(func.count()).select_from(Conversation).where(*filters)
-    )
+    total = session.scalar(select(func.count()).select_from(Conversation).where(*filters))
     rows = session.scalars(
         select(Conversation)
         .where(*filters)
@@ -63,10 +61,7 @@ def list_conversations(
         .offset(offset)
         .limit(limit)
     ).all()
-    return ConversationListResponse(
-        total=total,
-        items=[_conversation_item(conv) for conv in rows],
-    )
+    return ConversationListResponse(total=total, items=[_conversation_item(conv) for conv in rows])
 
 
 @router.post("/conversations", status_code=201, response_model=ConversationItem)
@@ -96,50 +91,12 @@ def get_conversation(
         .where(QaRequest.conversation_id == conv.id)
         .order_by(QaRequest.id)
     ).all()
-    request_ids = [row.id for row in qa_rows]
-    citation_map: dict[int, list[RestoredCitation]] = {rid: [] for rid in request_ids}
-    if request_ids:
-        citation_rows = session.execute(
-            select(QaCitation, KbDocumentVersion.version_no)
-            .outerjoin(KbDocumentVersion, KbDocumentVersion.id == QaCitation.doc_version_id)
-            .where(QaCitation.qa_request_id.in_(request_ids))
-            .order_by(QaCitation.id)
-        ).all()
-        for citation, version_no in citation_rows:
-            citation_map[citation.qa_request_id].append(
-                RestoredCitation(
-                    source_id=citation.source_id,
-                    citation_id=citation.citation_id,
-                    document_title=citation.document_title,
-                    document_version=version_no,
-                    locator=dict(citation.locator),
-                    quote=citation.quote,
-                )
-            )
-
-    messages: list[RestoredMessage] = []
-    for row in qa_rows:
-        messages.append(
-            RestoredMessage(
-                role="user", content=row.question, created_at=row.created_at
-            )
-        )
-        messages.append(
-            RestoredMessage(
-                role="assistant",
-                status=row.answer_status,
-                answer=row.answer,
-                request_id=row.request_id,
-                error_code=row.error_code,
-                citations=citation_map.get(row.id, []),
-                created_at=row.created_at,
-            )
-        )
+    citations = _citation_map(session, [row.id for row in qa_rows])
     return ConversationDetailResponse(
         conversation_id=conv.id,
         title=conv.title,
         updated_at=conv.updated_at,
-        messages=messages,
+        messages=_restore_messages(qa_rows, citations),
     )
 
 
@@ -151,3 +108,51 @@ def delete_conversation(
     conv = get_own_conversation(session, conversation_id, principal)
     session.delete(conv)
     session.commit()
+
+
+def _citation_map(session, request_ids: list[int]) -> dict[int, list[RestoredCitation]]:
+    """一次取出全部引用，按问答请求分组（带文档版本号供卷宗展示）。"""
+    citations: dict[int, list[RestoredCitation]] = {rid: [] for rid in request_ids}
+    if not request_ids:
+        return citations
+    rows = session.execute(
+        select(QaCitation, KbDocumentVersion.version_no)
+        .outerjoin(KbDocumentVersion, KbDocumentVersion.id == QaCitation.doc_version_id)
+        .where(QaCitation.qa_request_id.in_(request_ids))
+        .order_by(QaCitation.id)
+    ).all()
+    for citation, version_no in rows:
+        citations[citation.qa_request_id].append(
+            RestoredCitation(
+                source_id=citation.source_id,
+                citation_id=citation.citation_id,
+                document_title=citation.document_title,
+                document_version=version_no,
+                locator=dict(citation.locator),
+                quote=citation.quote,
+            )
+        )
+    return citations
+
+
+def _restore_messages(
+    qa_rows: list[QaRequest], citations: dict[int, list[RestoredCitation]]
+) -> list[RestoredMessage]:
+    """审计行还原为用户 / 助手交替的消息序列。"""
+    messages: list[RestoredMessage] = []
+    for row in qa_rows:
+        messages.append(
+            RestoredMessage(role="user", content=row.question, created_at=row.created_at)
+        )
+        messages.append(
+            RestoredMessage(
+                role="assistant",
+                status=row.answer_status,
+                answer=row.answer,
+                request_id=row.request_id,
+                error_code=row.error_code,
+                citations=citations.get(row.id, []),
+                created_at=row.created_at,
+            )
+        )
+    return messages
