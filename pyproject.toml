@@ -22,9 +22,6 @@ dependencies = [
   "pyjwt>=2.8,<3",
   "minio==7.2.20",
   "urllib3==2.8.0",
-  "langchain-community>=0.4.2",
-  "langchain-core>=1.7.6",
-  "langchain-openai>=1.7.4",
 ]
 
 [dependency-groups]
@@ -32,6 +29,10 @@ dev = [
     "pytest>=8.3,<10",
     "ragas>=0.4.3",
     "ruff>=0.9,<1",
+    # 仅 tests/eval_medical.py 评测脚本使用（RAGAS 裁判模型与 vertexai 兼容 stub），
+    # 运行时主链路 app/ 不依赖 langchain
+    "langchain-community>=0.4.2",
+    "langchain-openai>=1.7.4",
 ]
 
 [tool.uv]
