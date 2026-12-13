@@ -1,0 +1,69 @@
+.eval-page { display: flex; flex-direction: column; gap: 16px; padding-bottom: 40px; }
+
+/* KPI 概览 */
+.kpi-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 1px; background: var(--divider);
+}
+.kpi { background: var(--bg); padding: 14px 16px; }
+.kpi-value { font-size: 22px; font-weight: 600; color: var(--text); letter-spacing: 0.2px; }
+.kpi-label { font-size: 13px; color: var(--text-2); margin: 2px 0 4px; }
+
+/* 条形图 */
+.bar-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.bar-row { display: grid; grid-template-columns: 110px 1fr 240px; gap: 10px; align-items: center; }
+.bar-row:has(.wide) { grid-template-columns: 210px 1fr 240px; }
+.bar-name { font-size: 12.5px; color: var(--text-2); text-align: right; }
+.bar-track { height: 10px; background: var(--neutral-bg); border-radius: 3px; overflow: hidden; }
+.bar-fill { height: 100%; border-radius: 3px; }
+.b-blue { background: var(--blue); }
+.b-teal { background: var(--success); }
+.b-accent { background: var(--accent); }
+.bar-val { font-size: 12.5px; color: var(--text); font-variant-numeric: tabular-nums; }
+
+/* 三段胜出率 */
+.tri-track { display: flex; height: 10px; border-radius: 3px; overflow: hidden; background: var(--neutral-bg); }
+.tri { height: 100%; }
+.tri.rag { background: var(--blue); }
+.tri.tie { background: var(--text-3); opacity: 0.55; }
+.tri.bare { background: var(--warn); opacity: 0.65; }
+.tri-legend { font-size: 11.5px; color: var(--text-2); white-space: nowrap; }
+.sw { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin: 0 4px 0 8px; }
+.sw-rag { background: var(--blue); }
+.sw-tie { background: var(--text-3); opacity: 0.55; }
+.sw-bare { background: var(--warn); opacity: 0.65; }
+
+/* 二元分分布 */
+.dist-wrap { margin-top: 16px; }
+.dist-bar { display: flex; height: 12px; border-radius: 3px; overflow: hidden; margin-top: 6px; }
+.seg-ok { background: var(--success); }
+.seg-half { background: var(--warn); opacity: 0.7; }
+.seg-bad { background: var(--danger); opacity: 0.8; }
+.dist-legend { display: flex; gap: 16px; margin-top: 6px; font-size: 12px; color: var(--text-2); }
+.dotseg { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+
+/* tabs */
+.tabs { display: flex; gap: 6px; margin-bottom: 4px; }
+.tab {
+  border: 1px solid var(--border); background: var(--bg); color: var(--text-2);
+  font-size: 12.5px; padding: 4px 12px; border-radius: 999px; cursor: pointer;
+  transition: background 150ms ease, color 150ms ease;
+}
+.tab:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.tab.on { background: var(--blue-bg-strong); color: var(--blue); border-color: transparent; }
+.tab:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* qa 明细 */
+.qa-detail { margin-top: 18px; }
+.clickable { cursor: pointer; }
+.q-cell { max-width: 260px; }
+.reason-cell { color: var(--text-2); font-size: 12.5px; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.expand-row td { background: var(--bg-alt); }
+.answer-excerpt {
+  white-space: pre-wrap; font-size: 12.5px; color: var(--text); line-height: 1.6;
+  max-height: 220px; overflow: auto; background: var(--bg); border: 1px solid var(--divider);
+  border-radius: var(--radius-sm); padding: 8px 10px; margin-top: 6px;
+}
+
+.note { margin-top: 10px; font-size: 12.5px; }
+.file-badges { display: flex; flex-wrap: wrap; gap: 6px; }
