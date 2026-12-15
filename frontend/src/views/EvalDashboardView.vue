@@ -9,7 +9,6 @@ const overview = ref(null)
 const qaRows = ref(null)
 const loading = ref(true)
 const error = ref('')
-const prefTab = ref('with_reference')
 const expandedId = ref('')
 
 onMounted(async () => {
@@ -44,7 +43,6 @@ const kpis = computed(() => {
     { label: '检索 recall@1', sub: '华佗百科库', value: pct(rt['recall@1']) },
     { label: '开放问答正确分', sub: `二元分 · n=${(d.qa || {}).n ?? '—'}`, value: num((d.qa || {}).mean_score, 2) },
     { label: '忠实度', sub: 'RAGAS faithfulness', value: pct((d.ragas || {}).faithfulness, 1) },
-    { label: 'MCQ 准确率', sub: `CMMLU · n=${(d.mcq || {}).n ?? '—'}`, value: pct((d.mcq || {}).overall_acc, 1) },
     { label: '答案-金标余弦', sub: '百炼 embedding', value: num((d.qa || {}).cosine_gold_mean) },
     { label: '/qa 平均响应', sub: `成功率 ${pct(perf.success_rate, 0)}`, value: ms(perf.avg_ms) },
   ]
@@ -68,20 +66,6 @@ const ragasItems = computed(() => {
   ]
 })
 
-const prefAvailable = computed(() => {
-  const p = (ov().preference) || {}
-  return {
-    with_reference: Boolean(p.with_reference),
-    no_reference: Boolean(p.no_reference),
-  }
-})
-
-const prefDims = computed(() => {
-  const p = (ov().preference || {})[prefTab.value]
-  if (!p || !p.winrate_pct) return []
-  return Object.entries(p.winrate_pct).map(([dim, w]) => ({ dim, ...w }))
-})
-
 const binaryDist = computed(() => {
   if (!qaRows.value) return null
   const dist = { 1: 0, 0.5: 0, 0: 0 }
@@ -98,8 +82,6 @@ const binaryDist = computed(() => {
   ]
 })
 
-const mcq = computed(() => ov().mcq || null)
-
 const perfRows = computed(() => {
   const p = ov().system_perf || {}
   return Object.entries(p).map(([name, v]) => ({ name, ...v }))
@@ -109,8 +91,7 @@ const fileBadges = computed(() => {
   const present = new Set((ov().meta || {}).files_present || [])
   const wanted = [
     'retrieval_cmedqa.json', 'retrieval_huatuo.json', 'qa_summary.json',
-    'ragas_summary.json', 'mcq.jsonl', 'preference_summary.json',
-    'preference_with_gold_summary.json', 'system_perf.json',
+    'ragas_summary.json', 'system_perf.json',
   ]
   return wanted.map((name) => ({ name, ok: present.has(name) }))
 })
@@ -256,67 +237,7 @@ function dimBar(v) {
         </div>
       </section>
 
-      <!-- ⑤ 盲评胜出率 -->
-      <section class="panel">
-        <div class="panel-title">
-          <span class="h-serif">盲评胜出率 · RAG 全管线 vs 裸模型</span>
-          <span class="eyebrow">随机位次 · 裁判逐维选优（借鉴论文表 4-4~4-6）</span>
-        </div>
-        <div class="panel-body">
-          <div class="tabs">
-            <button class="tab" :class="{ on: prefTab === 'with_reference' }"
-                    :disabled="!prefAvailable.with_reference" @click="prefTab = 'with_reference'">
-              带参考答案
-            </button>
-            <button class="tab" :class="{ on: prefTab === 'no_reference' }"
-                    :disabled="!prefAvailable.no_reference" @click="prefTab = 'no_reference'">
-              无参考（论文口径）
-            </button>
-          </div>
-          <p v-if="!prefDims.length" class="empty">该口径本轮未运行。</p>
-          <div v-else class="bar-list">
-            <div v-for="row in prefDims" :key="row.dim" class="bar-row">
-              <span class="bar-name">{{ row.dim }}</span>
-              <div class="tri-track">
-                <div class="tri rag" :style="{ width: row.rag + '%' }" :title="`RAG ${row.rag}%`"></div>
-                <div class="tri tie" :style="{ width: row.tie + '%' }" :title="`平局 ${row.tie}%`"></div>
-                <div class="tri bare" :style="{ width: row.bare + '%' }" :title="`裸模型 ${row.bare}%`"></div>
-              </div>
-              <span class="bar-val tri-legend">
-                <i class="sw sw-rag"></i>{{ row.rag }}%
-                <i class="sw sw-tie"></i>{{ row.tie }}%
-                <i class="sw sw-bare"></i>{{ row.bare }}%
-              </span>
-            </div>
-            <p class="muted note">
-              <span class="sw sw-rag"></span>RAG 全管线胜
-              <span class="sw sw-tie"></span>平局
-              <span class="sw sw-bare"></span>裸模型胜——带参考口径体现事实性优势，无参考口径受长文流畅度影响。
-            </p>
-          </div>
-        </div>
-      </section>
-
-      <!-- ⑥ MCQ -->
-      <section class="panel">
-        <div class="panel-title">
-          <span class="h-serif">医学选择题 · CMMLU 8 子集</span>
-          <span v-if="!mcq" class="badge">未运行</span>
-          <span v-else class="eyebrow">n={{ mcq.n }} · 整体 {{ pct(mcq.overall_acc) }}（给出选项 {{ mcq.answered }} 题中 {{ pct(mcq.answered_acc) }}）</span>
-        </div>
-        <div v-if="mcq" class="panel-body">
-          <div class="bar-list">
-            <div v-for="(v, subject) in mcq.by_subject" :key="subject" class="bar-row">
-              <span class="bar-name wide">{{ subject }}</span>
-              <div class="bar-track"><div class="bar-fill b-blue" :style="{ width: (v.correct / v.total) * 100 + '%' }"></div></div>
-              <span class="bar-val">{{ v.correct }}/{{ v.total }}</span>
-            </div>
-          </div>
-          <p class="muted note">{{ mcq.no_option }}/{{ mcq.n }} 题因证据不足未给出选项（拒答），按错误计入整体。</p>
-        </div>
-      </section>
-
-      <!-- ⑦ 工程指标 -->
+      <!-- ⑤ 工程指标 -->
       <section v-if="perfRows.length" class="panel">
         <div class="panel-title">
           <span class="h-serif">性能与工程指标</span>
@@ -343,7 +264,7 @@ function dimBar(v) {
         </div>
       </section>
 
-      <!-- ⑧ 本轮说明 -->
+      <!-- ⑥ 本轮说明 -->
       <section class="panel">
         <div class="panel-title">
           <span class="h-serif">本轮评测文件</span>

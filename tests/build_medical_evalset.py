@@ -3,7 +3,6 @@
 原始数据来源（均走 hf-mirror.com，获取命令见 tests/data/medical/README.md）：
 - FreedomIntelligence/huatuo_encyclopedia_qa  华佗百科问答（开放问答，长答案）
 - C-MTEB/CmedqaRetrieval(+qrels)              cMedQA 医疗检索评测三元组（10w 语料/3999 查询/qrels）
-- lmlmcat/cmmlu                                CMMLU 医学子集（中文选择题）
 
 用法：
     uv run python tests/build_medical_evalset.py
@@ -12,7 +11,6 @@
 from __future__ import annotations
 
 import ast
-import csv
 import json
 import random
 import sys
@@ -25,18 +23,6 @@ from tests.medeval.common import DATA, ROOT, SEED, read_jsonl, write_jsonl
 
 RAW = ROOT / "data" / "medical" / "raw"
 OUT = DATA
-
-# CMMLU 中医学相关子集（解剖/临床知识/医学统计/预防营养/内科学/中医等）
-CMMLU_MEDICAL_SUBJECTS = [
-    "anatomy",
-    "clinical_knowledge",
-    "college_medicine",
-    "college_medical_statistics",
-    "genetics",
-    "nutrition",
-    "professional_medicine",
-    "traditional_chinese_medicine",
-]
 
 CORPUS_EVAL_SIZE = 10000  # 检索评测语料抽样规模（全部金标文档 + 随机干扰）
 DOCS_PER_KB_FILE = 250   # 知识库 md 分片：每文件文档数（控制单文件在几 MB 内）
@@ -83,28 +69,6 @@ def build_open_qa() -> dict[str, int]:
         write_jsonl(OUT / f"qa_open_{split}.jsonl", rows)
         counts[f"qa_open_{split}"] = len(rows)
     return counts
-
-
-def build_mcq() -> int:
-    rows = []
-    for subject in CMMLU_MEDICAL_SUBJECTS:
-        path = RAW / "cmmlu" / "test" / f"{subject}.csv"
-        if not path.exists():
-            continue
-        with path.open(encoding="utf-8", newline="") as f:
-            for i, rec in enumerate(csv.DictReader(f)):
-                rec = {k.lower().strip(): v for k, v in rec.items() if k}
-                options = {K: rec[K.lower()] for K in "ABCD" if rec.get(K.lower())}
-                answer = (rec.get("answer") or "").strip().upper()
-                # 题干选项残缺、答案不是 A-D 字母的题直接丢弃：
-                # 保证进入评测的每一题都有唯一可判定的标准答案
-                if not rec.get("question") or answer not in "ABCD":
-                    continue
-                rows.append({"id": f"cmmlu-{subject}-{i:04d}", "subject": subject,
-                             "question": rec["question"].strip(), "options": options,
-                             "answer": answer, "source": "lmlmcat/cmmlu"})
-    write_jsonl(OUT / "mcq_zh.jsonl", rows)
-    return len(rows)
 
 
 def _write_kb_parts(source: str, title: str, docs: list[tuple[str, str]], size: int) -> int:
@@ -169,7 +133,6 @@ def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     manifest = {}
     manifest.update(build_open_qa())
-    manifest["mcq_zh"] = build_mcq()
     manifest.update(build_retrieval_and_kb())
     (OUT / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2),
                                        encoding="utf-8", newline="\n")

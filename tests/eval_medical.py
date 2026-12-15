@@ -1,7 +1,7 @@
 """医疗评测脚本入口（用法与说明见 medeval.cli 的 --help 文案）。
 
 子命令实现按评测维度拆分在 tests/medeval/ 包内：
-cli（参数组装）/ ingest / retrieve / qa / mcq / preference / ragas_eval，
+cli（参数组装）/ ingest / retrieve / qa / ragas_eval，
 公共部分在 common（路径与数据工具）、client（HTTP 与耗时）、models（网关复用）。
 """
 

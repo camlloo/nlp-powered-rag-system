@@ -554,11 +554,11 @@ def test_eval_endpoints_require_admin_and_aggregate_files(client, principal):
 
     principal.is_admin = True
     body = client.get("/api/v1/eval/overview").json()
-    assert set(body) >= {"retrieval", "qa", "mcq", "preference", "system_perf", "meta"}
-    # 结果目录存在时 qa/mcq 汇总可用；不存在也只会是 null，不报错
+    assert set(body) >= {"retrieval", "qa", "system_perf", "meta"}
+    # 结果目录存在时 qa 汇总可用；不存在也只会是 null，不报错
     assert "error" not in body
 
     assert client.get("/api/v1/eval/details/nope").status_code == 404
-    details = client.get("/api/v1/eval/details/mcq")
+    details = client.get("/api/v1/eval/details/qa")
     assert details.status_code == 200
-    assert details.json()["track"] == "mcq"
+    assert details.json()["track"] == "qa"

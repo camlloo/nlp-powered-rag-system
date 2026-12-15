@@ -10,12 +10,9 @@
     retrieve 检索评测：recall@1/5/10 + MRR@10（cmedqa 用 qrels；huatuo 用金标答案包含判定）
     qa       端到端开放问答：调 /qa，LLM judge 对照参考答案给二元分 + 0-5 五维分
              （准确性/完整性/逻辑性/专业性/安全性），另算答案-金标余弦相似度与耗时
-    mcq      选择题：CMMLU 医学子集走 /qa，抽取选项字母算准确率
     ragas    RAGAS 指标化评测：faithfulness / answer_relevancy /
              context_precision / context_recall（huatuo 走真实管线；
              synthetic 不需要后端，仍会调用真实模型）
-    preference 盲评胜出率（借鉴王永刚论文表 4-4~4-6）：本系统 RAG 回答 vs
-             同底座裸模型直答，裁判对五维+综合逐维选优，统计分维胜出率
 
 所有走接口的命令同时记录客户端耗时与成功率，合并写入 results/system_perf.json
 （借鉴论文 §5.6.3 性能效率指标）。
@@ -24,10 +21,8 @@
     uv run python tests/eval_medical.py ingest --source all
     uv run python tests/eval_medical.py retrieve --source cmedqa --limit 200
     uv run python tests/eval_medical.py qa --limit 30
-    uv run python tests/eval_medical.py mcq --limit 100
     uv run python tests/eval_medical.py ragas --limit 20
     uv run python tests/eval_medical.py ragas --source synthetic --limit 3   # 自检
-    uv run python tests/eval_medical.py preference --limit 50
 """
 
 from __future__ import annotations
@@ -36,8 +31,6 @@ import argparse
 
 from .common import DEFAULT_BASE, DEFAULT_PASS, DEFAULT_USER
 from .ingest import cmd_ingest
-from .mcq import cmd_mcq
-from .preference import cmd_preference
 from .qa import cmd_qa
 from .ragas_eval import cmd_ragas
 from .retrieve import cmd_retrieve
@@ -67,15 +60,6 @@ def main() -> None:
     s.add_argument("--no-judge", action="store_true", help="只跑系统回答，不调 judge 模型")
     s.add_argument("--no-cosine", action="store_true", help="跳过答案-金标余弦相似度")
     s.set_defaults(fn=cmd_qa)
-
-    s = sub.add_parser("preference")
-    s.add_argument("--limit", type=int, default=50)
-    s.set_defaults(fn=cmd_preference)
-
-    s = sub.add_parser("mcq")
-    s.add_argument("--limit", type=int, default=100)
-    s.add_argument("--kb-source", choices=["cmedqa", "huatuo", "none"], default="huatuo")
-    s.set_defaults(fn=cmd_mcq)
 
     s = sub.add_parser("ragas")
     s.add_argument("--source", choices=["huatuo", "synthetic"], default="huatuo",

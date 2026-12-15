@@ -1,7 +1,7 @@
 """ingest 评测维度：建评测知识库并上传语料，等索引任务收敛。
 
 这是其余评测的前置步骤：语料经真实的上传协议入库、由 worker 建好快照后，
-retrieve/qa/mcq/preference/ragas 才有东西可评。
+retrieve/qa/ragas 才有东西可评。
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ def cmd_ingest(args) -> None:
     流程：登录 → 查找/创建评测知识库（优先复用同名活库；软删永久占名，
           创建撞名时依次试 -r2..-r9 后缀）→ 逐片 POST /kbs/{kb_id}/documents
           触发索引 → 轮询 /jobs/{jid} 等全部收敛。
-    输出：kb_id 写入 .kb_state.json，供 retrieve/qa/mcq/preference/ragas 取用。
+    输出：kb_id 写入 .kb_state.json，供 retrieve/qa/ragas 取用。
     调试：--max-files 只上传前 N 片，做小规模冒烟。
     """
     state = load_state()

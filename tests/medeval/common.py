@@ -85,7 +85,7 @@ def save_state(state: dict) -> None:
 
 
 def save_report(name: str, summary: dict, details: list[dict]) -> None:
-    """问答和盲评都输出一份汇总和一份逐题明细，保留已有文件名。"""
+    """每个评测输出一份汇总和一份逐题明细，保留已有文件名。"""
     detail_name = "qa_open" if name == "qa" else name
     write_jsonl(RESULTS / f"{detail_name}.jsonl", details)
     write_json(RESULTS / f"{name}_summary.json", summary)

@@ -35,7 +35,7 @@ class Client:
             return self.post(path, **kwargs)
 
     def answer(self, question: str, kb_id: int | None, track: str) -> str:
-        """开放问答、选择题和盲评都保留失败占位，避免漏掉失败样本。"""
+        """开放问答保留失败占位，避免漏掉失败样本。"""
         payload = {"question": question}
         if kb_id is not None:
             payload["kb_id"] = kb_id

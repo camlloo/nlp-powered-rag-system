@@ -46,7 +46,7 @@
 
 - ✅ 组织标签、用户角色与成员关系管理，支持条件组合查询与分页
 - ✅ 会话管理：历史对话列表、继续追问、删除
-- ✅ 管理端「模型评测」页：展示检索、开放问答、盲评胜出率、RAGAS 归因与工程指标的最新一轮结果
+- ✅ 管理端「模型评测」页：展示检索、开放问答、RAGAS 归因与工程指标的最新一轮结果
 
 ## 界面截图
 
@@ -286,7 +286,7 @@ Docker 示例可执行 `docker exec -it nlp-rag-postgres psql -U postgres -d nlp
 
 ### 模型评测（管理员）
 
-侧栏「模型评测」页展示最近一轮评测结果：检索指标（P/R/F1@k、MRR）、五维裁判评分、盲评胜出率（带参考 / 无参考两种口径）、RAGAS 归因指标与响应耗时统计。数据来源与运行方式见[医疗评测体系](#医疗评测体系)。
+侧栏「模型评测」页展示最近一轮评测结果：检索指标（P/R/F1@k、MRR）、五维裁判评分、RAGAS 归因指标与响应耗时统计。数据来源与运行方式见[医疗评测体系](#医疗评测体系)。
 
 ## 接口文档
 
@@ -392,17 +392,15 @@ npm --prefix frontend run build               # 前端构建
 # 下载数据集（hf-mirror，命令见上文的 README）后构建评测集
 uv run --with pyarrow python tests/build_medical_evalset.py
 
-# 建评测库并运行六个评测维度（种子固定 42 可复现，结果写入 tests/data/medical/results/）
+# 建评测库并运行评测维度（种子固定 42 可复现，结果写入 tests/data/medical/results/）
 uv run python tests/eval_medical.py ingest --source all
 uv run python tests/eval_medical.py retrieve --source cmedqa --limit 200
 uv run python tests/eval_medical.py retrieve --source huatuo --limit 200
 uv run python tests/eval_medical.py qa --limit 50
-uv run python tests/eval_medical.py mcq --limit 100
-uv run python tests/eval_medical.py preference --limit 50
 uv run python tests/eval_medical.py ragas --limit 20
 ```
 
-评测方法借鉴学位论文《基于检索增强与大模型的医疗问答方法研究》（王永刚）并做了适配：采纳五维裁判评分、盲评胜出率与响应耗时 / 成功率指标，以检索排序指标 + RAGAS 归因替代区分度不足的 BERTScore。最近一轮完整结果见[医疗问答系统评测报告](docs/医疗问答系统评测报告_20261111.md)。
+评测方法借鉴学位论文《基于检索增强与大模型的医疗问答方法研究》（王永刚）并做了适配：采纳五维裁判评分与响应耗时 / 成功率指标，以检索排序指标 + RAGAS 归因替代区分度不足的 BERTScore。最近一轮完整结果见[医疗问答系统评测报告](docs/医疗问答系统评测报告_20261111.md)。
 
 ## 常见问题
 

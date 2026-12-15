@@ -2,7 +2,6 @@
 
 数据源为 tests/eval_medical.py 落在 settings.eval_results_dir 的
 JSON/JSONL 产物文件：不落库、不缓存，文件缺失一律返回 null（页面显示"未运行"）。
-mcq 评测维度的汇总原本只打印在 stdout，这里从明细重算并额外披露"给出选项者"口径。
 """
 
 from __future__ import annotations
@@ -15,14 +14,11 @@ from fastapi import APIRouter
 from app.api.deps import AdminDep
 from app.core.config import get_settings
 from app.core.errors import NotFound
-from app.core.eval_metrics import mcq_stats
 
 router = APIRouter(tags=["eval"])
 
 _DETAIL_TRACKS = {
     "qa": ("qa_open.jsonl", 2000),
-    "preference": ("preference.jsonl", 2000),
-    "mcq": ("mcq.jsonl", 600),
 }
 
 
@@ -66,7 +62,6 @@ def _retrieval_summary(directory: Path, source: str):
 @router.get("/eval/overview")
 def eval_overview(_: AdminDep) -> dict:
     directory = _results_dir()
-    mcq_rows = _read_jsonl(directory / "mcq.jsonl")
     return {
         "retrieval": {
             "cmedqa": _retrieval_summary(directory, "cmedqa"),
@@ -74,11 +69,6 @@ def eval_overview(_: AdminDep) -> dict:
         },
         "qa": _read_json(directory / "qa_summary.json"),
         "ragas": _read_json(directory / "ragas_summary.json"),
-        "mcq": mcq_stats(mcq_rows) if mcq_rows else None,
-        "preference": {
-            "no_reference": _read_json(directory / "preference_summary.json"),
-            "with_reference": _read_json(directory / "preference_with_gold_summary.json"),
-        },
         "system_perf": _read_json(directory / "system_perf.json"),
         "meta": {
             "manifest": _read_json(directory.parent / "manifest.json"),

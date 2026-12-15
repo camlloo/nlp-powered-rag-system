@@ -8,8 +8,6 @@
 ```
 qa_open_test.jsonl / qa_open_dev.jsonl   开放问答（华佗百科，1000+1000 条）
   {id, questions: [同义改写...], gold_answer, source}
-mcq_zh.jsonl                              中文医学选择题（CMMLU 8 个子集，1646 条）
-  {id, subject, question, options: {A..D}, answer, source}
 retrieval/queries.jsonl                   检索查询（cMedQA，3999 条）{id, text}
 retrieval/qrels.jsonl                     相关性标注（7449 条）{qid, pid, score}
 retrieval/corpus_eval.jsonl               评测语料（10000 篇 = 全部金标 + 随机干扰）{pid, text}
@@ -27,7 +25,6 @@ results/                                  评测输出（自动创建）
 |---|---|---|
 | FreedomIntelligence/huatuo_encyclopedia_qa | 开放问答 gold + 华佗知识库 | raw/huatuo_enc_test.jsonl, huatuo_enc_val.jsonl |
 | C-MTEB/CmedqaRetrieval + qrels | 检索 recall/MRR 评测 + cMedQA 知识库 | raw/cmedqa_corpus/queries/qrels.parquet |
-| lmlmcat/cmmlu（cmmlu_v1_0_1.zip） | 医学选择题（解剖/临床知识/中医等） | raw/cmmlu/test/*.csv |
 
 重新下载示例：
 
@@ -47,10 +44,8 @@ uv run python tests/eval_medical.py ingest --source all          # 建两个评�
 uv run python tests/eval_medical.py retrieve --source cmedqa     # recall@1/5/10, MRR@10
 uv run python tests/eval_medical.py retrieve --source huatuo
 uv run python tests/eval_medical.py qa --limit 30                # /qa + LLM judge：二元分+五维0-5分+金标余弦
-uv run python tests/eval_medical.py mcq --limit 100              # 选择题准确率
 uv run python tests/eval_medical.py ragas --limit 20             # RAGAS 四指标（真实管线）
 uv run python tests/eval_medical.py ragas --source synthetic --limit 3  # RAGAS 离线自检
-uv run python tests/eval_medical.py preference --limit 50        # RAG vs 裸模型盲评胜出率（借鉴论文）
 ```
 
 ### 论文借鉴项（王永刚《基于检索增强与大模型的医疗问答方法研究》）
@@ -58,11 +53,10 @@ uv run python tests/eval_medical.py preference --limit 50        # RAG vs 裸模
 | 借鉴点 | 落点 | 输出 |
 |---|---|---|
 | 0–5 五维裁判评分（准确性/完整性/逻辑性/专业性/安全性，论文 §5.6.3） | `qa` | `results/qa_summary.json`（dim_means_0_5）+ `qa_open.jsonl` 逐条 dims |
-| 盲评胜出率（论文表 4-4~4-6） | `preference`（RAG 全管线 vs 同底座裸模型直答，随机位次） | `results/preference_summary.json` 分维 win/tie 百分比 |
 | 性能效率指标（成功率/平均·最小·最大响应时间，论文表 5-2） | 各命令逐请求计时 | `results/system_perf.json` 分节合并 |
 | 答案-金标余弦相似度（论文 §3.3.2） | `qa`（百炼 embedding） | `qa_summary.json.cosine_gold_mean` |
 
-不采纳 BERTScore：需引入 torch、医疗长答案上组间区分度差（论文各组 F1 差距 <0.02），由 RAGAS 四指标与盲评覆盖。
+不采纳 BERTScore：需引入 torch、医疗长答案上组间区分度差（论文各组 F1 差距 <0.02），由 RAGAS 四指标覆盖。
 裁判沿用项目百炼 chat_model（与生成底座同族，同族偏差在评测报告中披露）。
 
 ### RAGAS 指标化评测
@@ -94,6 +88,4 @@ retrieved_contexts）+ `/qa`（取 response），reference=金标答案，计算
 
 - 检索命中 = 最终证据列表（evidence→reranked→fused 依次取用）中某 chunk 文本
   与金标文档文本互相包含（归一化去空白/标点后比较）；
-- 开放问答 = 裁判模型对照参考答案给二元分 1 / 0.5 / 0，并附五维 0–5 分与拒答理由；
-- 盲评胜出率 = 裁判在两个匿名候选（RAG/裸模型）中逐维选优，允许 tie，随机左右位次；
-- 选择题 = 正则从系统回答抽 A-D 字母（优先“答案是X”句式）。
+- 开放问答 = 裁判模型对照参考答案给二元分 1 / 0.5 / 0，并附五维 0–5 分与拒答理由。
