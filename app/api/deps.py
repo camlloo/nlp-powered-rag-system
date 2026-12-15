@@ -1,8 +1,4 @@
-"""路由依赖项：数据库会话、认证主体与统一授权校验点。
-
-后期以 JWT RBAC 启用成员与角色管理时，只在 ``require_kb_access`` 内实现成员与
-角色判断，业务模块与路由不改动。
-"""
+"""路由共用的数据库会话、认证主体、权限检查和服务工厂。"""
 
 from typing import Annotated
 
@@ -12,9 +8,10 @@ from sqlalchemy.orm import Session
 
 from app.core.auth import Principal, authenticate, role_at_least
 from app.core.config import Settings, get_settings
-from app.core.errors import Forbidden, NotFound
-from app.db.models import KbCollection, KbMember
+from app.core.errors import Conflict, Forbidden, NotFound
+from app.db.models import KbCollection, KbDocument, KbMember
 from app.db.session import get_session
+from app.db.spaces import get_or_create_main_space
 from app.gateways.factory import get_chat_gateway, get_embedding_gateway
 from app.generation.service import QaService
 from app.indexing.cache import get_index_cache
@@ -65,6 +62,28 @@ def require_kb_access(
     if not role_at_least(member.role, min_role):
         raise Forbidden("当前角色权限不足")
     return kb
+
+
+def require_document_editor(session: Session, principal: Principal, document_id: int) -> KbDocument:
+    """修改和删除都允许管理员、上传者或知识库编辑者操作。先验权限再报已删除。"""
+    document = session.get(KbDocument, document_id)
+    if document is None:
+        raise NotFound("文档不存在")
+    if not principal.can_see_all() and document.uploader_user_id != principal.user_id:
+        require_kb_access(
+            kb_id=document.kb_id, session=session, principal=principal, min_role="editor"
+        )
+    if document.deleted_at is not None:
+        raise Conflict("文档已删除")
+    return document
+
+
+def resolve_search_kb(kb_id: int | None, session: Session, principal: Principal) -> int:
+    """缺省检索主空间，由检索层过滤文档。显式指定知识库时先校验成员资格。"""
+    if kb_id is None:
+        return get_or_create_main_space(session).id
+    require_kb_access(kb_id=kb_id, session=session, principal=principal)
+    return kb_id
 
 
 def build_retrieval_service() -> RetrievalService:

@@ -3,29 +3,17 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import jwt
 import numpy as np
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-from pgvector.sqlalchemy import Vector
-from sqlalchemy import BigInteger, create_engine, select
-from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy import select
 
-from app.api import admin, auth, documents, kbs, qa
-from app.api import eval as eval_api
-from app.api.deps import _current_principal
 from app.core import auth as auth_core
-from app.core.auth import Principal, hash_password, issue_jwt
-from app.core.config import Settings, get_settings
-from app.core.errors import Conflict, ServiceUnavailable, register_exception_handlers
-from app.db import session as db_session
-from app.db.base import Base
+from app.core.auth import hash_password, issue_jwt
+from app.core.config import Settings
+from app.core.errors import Conflict, ServiceUnavailable
 from app.db.models import (
     AppUser,
     Conversation,
@@ -51,69 +39,6 @@ from app.indexing.snapshot_manifest import Manifest, create_index_row
 from app.indexing.snapshot_publish import publish_snapshot
 from app.storage import build_object_key, object_uri
 from app.workers.runner import execute_claimed
-
-
-@compiles(BigInteger, "sqlite")
-def _sqlite_bigint(_type, _compiler, **_kwargs):
-    return "INTEGER"
-
-
-@compiles(JSONB, "sqlite")
-def _sqlite_json(_type, _compiler, **_kwargs):
-    return "JSON"
-
-
-@compiles(Vector, "sqlite")
-def _sqlite_vector(_type, _compiler, **_kwargs):
-    return "TEXT"
-
-
-@pytest.fixture
-def sessions(monkeypatch):
-    engine = create_engine(
-        "sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False}
-    )
-    Base.metadata.create_all(engine)
-    factory = sessionmaker(engine, expire_on_commit=False, autoflush=False)
-    monkeypatch.setattr(db_session, "SessionLocal", factory)
-    monkeypatch.setattr(auth, "SessionLocal", factory)
-    yield factory
-    engine.dispose()
-
-
-@pytest.fixture
-def settings(monkeypatch):
-    config = Settings(
-        _env_file=None, api_token="test-static-admin-token",
-        jwt_secret="test-jwt-secret-for-offline-regression-tests",
-    )
-    monkeypatch.setattr(auth_core, "get_settings", lambda: config)
-    monkeypatch.setattr(auth, "get_settings", lambda: config)
-    return config
-
-
-@pytest.fixture
-def principal():
-    return Principal(tenant_id=1, user_id=2, username="tester")
-
-
-@pytest.fixture
-def client(sessions, settings, principal):
-    app = FastAPI()
-    register_exception_handlers(app)
-    for router in (auth.router, documents.router, kbs.router, qa.router, admin.router,
-                   eval_api.router):
-        app.include_router(router, prefix="/api/v1")
-    app.dependency_overrides[_current_principal] = lambda: principal
-
-    def session_dependency():
-        with sessions() as session:
-            yield session
-
-    app.dependency_overrides[db_session.get_session] = session_dependency
-    app.dependency_overrides[get_settings] = lambda: settings
-    with TestClient(app) as test_client:
-        yield test_client
 
 
 def _add_document(session, document_id, kb_id, **attributes):
@@ -235,13 +160,66 @@ def test_document_list_excludes_deleted_kbs_and_other_tenants(client, sessions):
     assert [row["document_id"] for row in response.json()["items"]] == [1]
 
 
-def test_main_space_creation_matches_model_constraints(sessions, settings, monkeypatch):
-    monkeypatch.setattr("app.db.spaces.get_settings", lambda: settings)
+def test_main_space_creation_matches_model_constraints(sessions, settings):
     with sessions() as session:
         first = get_or_create_main_space(session).id
     with sessions() as session:
         assert get_or_create_main_space(session).id == first
         assert len(session.scalars(select(KbCollection)).all()) == 1
+
+
+@pytest.mark.parametrize("method", ["PATCH", "DELETE"])
+def test_edit_and_delete_share_document_access(client, sessions, principal, method):
+    def request():
+        options = {"json": {"visibility": "public"}} if method == "PATCH" else {}
+        return client.request(method, "/api/v1/documents/1", **options).status_code
+
+    assert request() == 404
+    principal.user_id = 3
+    with sessions() as session:
+        session.add(KbCollection(id=1, tenant_id=1, name="main"))
+        _add_document(session, 1, 1, visibility="private")
+        session.add(KbMember(kb_id=1, user_id=3, role="viewer"))
+        session.commit()
+    assert request() == 403
+    with sessions() as session:
+        session.get(KbMember, (1, 3)).role = "editor"
+        session.commit()
+    assert request() == 200
+    if method == "PATCH":
+        assert client.delete("/api/v1/documents/1").status_code == 200
+    assert request() == 409
+    principal.user_id = 4
+    assert request() == 403  # 未授权用户不能从错误码判断文档是否已删除
+
+
+@pytest.mark.parametrize("path,route,org_id,first_error", [
+    ("/documents", "documents:main", None, 422), ("/kbs/1/documents", "documents:1", 3, 413),
+])
+def test_upload_validation_and_target(
+    client, sessions, principal, monkeypatch, path, route, org_id, first_error,
+):
+    principal.org_tag_ids = {7, 3}
+    with sessions() as session:
+        session.add(KbCollection(id=1, tenant_id=1, name="主空间"))
+        session.add(KbMember(kb_id=1, user_id=principal.user_id, role="editor"))
+        session.commit()
+    response = client.post("/api/v1" + path, files={"file": ("a.txt", b"")},
+                           data={"visibility": "invalid"})
+    assert response.status_code == first_error
+    register = Mock(return_value={"job_id": 1, "document_id": 1, "version_no": 1, "kb_id": 1})
+    monkeypatch.setattr("app.indexing.upload.require_lockable_database", lambda session: None)
+    monkeypatch.setattr("app.indexing.upload.run_upload", register)
+    response = client.post(
+        "/api/v1" + path, files={"file": ("a.txt", b"abc", "text/plain")},
+        headers={"Idempotency-Key": "test-id"}, data={"visibility": "public"},
+    )
+    assert response.status_code == 202
+    command = register.call_args.args[1]
+    assert (command.route, command.org_tag_id) == (route, org_id)
+    assert command.idempotency_key == "test-id"
+    assert (command.filename, command.content_type, command.fmt) == ("a.txt", "text/plain", "txt")
+    assert (command.payload, command.visibility) == (b"abc", "public")
 
 
 def test_deleted_document_jobs_remain_readable_by_the_uploader(client, sessions):

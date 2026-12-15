@@ -17,18 +17,16 @@ from __future__ import annotations
 from fastapi import APIRouter, File, Form, Header, Query, UploadFile
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
-from starlette.concurrency import run_in_threadpool
 
-from app.api.deps import PrincipalDep, SessionDep, SettingsDep, require_kb_access
+from app.api.deps import PrincipalDep, SessionDep, SettingsDep, require_document_editor
 from app.api.document_queries import current_document_row, document_item, document_page
-from app.api.upload_input import read_upload
+from app.api.upload_input import read_upload, submit_upload
 from app.core.auth import Principal
-from app.core.errors import Conflict, Forbidden, NotFound, ValidationFailed
-from app.core.visibility import visibility_filters
+from app.core.errors import Forbidden, NotFound, ValidationFailed
+from app.core.visibility import validate_visibility, visibility_filters
 from app.db.kb_state import bump_acl_revision
 from app.db.models import AppUser, KbChunk, KbCollection, KbDocument, OrgTag
 from app.db.spaces import get_or_create_main_space
-from app.indexing.upload import create_document_record
 from app.schemas.api import (
     DocumentItem,
     DocumentPatchRequest,
@@ -65,22 +63,13 @@ async def upload_document(
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> object:
     """上传文档：归属个人或组织，公开 / 私有决定检索可见范围。"""
-    if visibility not in ("private", "public"):
-        raise ValidationFailed("visibility 仅支持 private / public")
-    uploaded = await read_upload(file, settings)  # 413 / 422
+    validate_visibility(visibility)
+    uploaded = await read_upload(file, settings)
     org_tag_id = resolve_org_scope(session, principal, scope)
-    kb = get_or_create_main_space(session)
-    return await run_in_threadpool(
-        create_document_record,
-        session=session,
-        principal=principal,
-        settings=settings,
-        kb=kb,
+    return await submit_upload(
+        session, principal, settings, uploaded,
+        kb=get_or_create_main_space(session),
         org_tag_id=org_tag_id,
-        filename=uploaded.filename,
-        content_type=uploaded.content_type,
-        payload=uploaded.payload,
-        fmt=uploaded.fmt,
         visibility=visibility,
         idempotency_key=idempotency_key,
         route="documents:main",
@@ -134,13 +123,12 @@ def update_document(
     """
     if payload.scope is None and payload.visibility is None:
         raise ValidationFailed("至少提供 scope 或 visibility 之一")
-    document = _require_document_editor(session, principal, document_id)
+    document = require_document_editor(session, principal, document_id)
 
     if payload.scope is not None:
         document.org_tag_id = resolve_org_scope(session, principal, payload.scope)
     if payload.visibility is not None:
-        if payload.visibility not in ("private", "public"):
-            raise ValidationFailed("visibility 仅支持 private / public")
+        validate_visibility(payload.visibility)
         document.visibility = payload.visibility
 
     _sync_chunk_acl(session, document)
@@ -152,22 +140,6 @@ def update_document(
         select(AppUser.username).where(AppUser.id == document.uploader_user_id)
     )
     return document_item(*row, uploader_username)
-
-
-def _require_document_editor(
-    session: Session, principal: Principal, document_id: int
-) -> KbDocument:
-    """取文档并校验编辑权限：管理员 ∨ 上传者本人 ∨ 原知识库 editor；已删除报 409。"""
-    document = session.get(KbDocument, document_id)
-    if document is None:
-        raise NotFound("文档不存在")
-    if not principal.can_see_all() and document.uploader_user_id != principal.user_id:
-        require_kb_access(
-            kb_id=document.kb_id, session=session, principal=principal, min_role="editor"
-        )
-    if document.deleted_at is not None:
-        raise Conflict("文档已删除")
-    return document
 
 
 def _sync_chunk_acl(session: Session, document: KbDocument) -> None:

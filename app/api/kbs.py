@@ -11,18 +11,22 @@ from datetime import datetime
 
 from fastapi import APIRouter, File, Form, Header, Query, UploadFile
 from sqlalchemy import select, update
-from starlette.concurrency import run_in_threadpool
 
-from app.api.deps import PrincipalDep, SessionDep, SettingsDep, require_kb_access
+from app.api.deps import (
+    PrincipalDep,
+    SessionDep,
+    SettingsDep,
+    require_document_editor,
+    require_kb_access,
+)
 from app.api.document_queries import document_item, document_page
-from app.api.upload_input import read_upload
-from app.core.errors import AppError, Conflict, NotFound, ValidationFailed
-from app.core.visibility import visibility_filters
+from app.api.upload_input import read_upload, submit_upload
+from app.core.errors import AppError, Conflict
+from app.core.visibility import validate_visibility, visibility_filters
 from app.db.kb_state import bump_data_revision
 from app.db.models import KbCollection, KbDocument, KbMember
 from app.db.spaces import MAIN_SPACE_NAME
 from app.indexing.jobs import enqueue_job
-from app.indexing.upload import create_document_record
 from app.schemas.api import (
     DocumentDeleted,
     DocumentListResponse,
@@ -86,22 +90,13 @@ async def upload_document(
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> object:
     kb = require_kb_access(kb_id=kb_id, session=session, principal=principal, min_role="editor")
-    uploaded = await read_upload(file, settings)  # 413 / 422
-    if visibility not in ("private", "public"):
-        raise ValidationFailed("visibility 仅支持 private / public")
-    # 组织标签：随上传者继承（首个组织标签）；检索级过滤依据
-    org_tag_id = sorted(principal.org_tag_ids)[0] if principal.org_tag_ids else None
-    return await run_in_threadpool(
-        create_document_record,
-        session=session,
-        principal=principal,
-        settings=settings,
+    uploaded = await read_upload(file, settings)
+    validate_visibility(visibility)
+    # 知识库入口沿用上传者编号最小的组织标签。
+    return await submit_upload(
+        session, principal, settings, uploaded,
         kb=kb,
-        org_tag_id=org_tag_id,
-        filename=uploaded.filename,
-        content_type=uploaded.content_type,
-        payload=uploaded.payload,
-        fmt=uploaded.fmt,
+        org_tag_id=min(principal.org_tag_ids, default=None),
         visibility=visibility,
         idempotency_key=idempotency_key,
         route=f"documents:{kb_id}",
@@ -166,7 +161,7 @@ def delete_document(
 ) -> DocumentDeleted:
     """逻辑删除：同事务写 deleted_at 并递增 data_revision，
     随后登记重建与物理清理任务。权限：管理员 ∨ 上传者本人 ∨ 知识库 editor。"""
-    document = _require_deletable_document(session, principal, document_id)
+    document = require_document_editor(session, principal, document_id)
     deleted_at = datetime.now(dt.UTC)
     result = session.execute(
         update(KbDocument)
@@ -199,20 +194,6 @@ def delete_document(
         reindex_job_id=reindex_job.id,
         cleanup_job_id=cleanup_job.id,
     )
-
-
-def _require_deletable_document(session, principal, document_id: int) -> KbDocument:
-    """删除资格：管理员 ∨ 上传者本人 ∨ 知识库 editor；不存在 404，已删除 409。"""
-    document = session.get(KbDocument, document_id)
-    if document is None:
-        raise NotFound("文档不存在")
-    if not principal.can_see_all() and document.uploader_user_id != principal.user_id:
-        require_kb_access(
-            kb_id=document.kb_id, session=session, principal=principal, min_role="editor"
-        )
-    if document.deleted_at is not None:
-        raise Conflict("文档已删除")
-    return document
 
 
 @router.post("/kbs/{kb_id}/members", include_in_schema=True)

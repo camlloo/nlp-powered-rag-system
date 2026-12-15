@@ -1,17 +1,17 @@
-"""文档可见性规则：自己的 ∨ 公开 ∨ 组织标签匹配；管理员旁路。
-
-同一条规则在系统里有三种形态，都从本模块出，避免各处判断走样：
-
-- ``can_view_document``：对一行文档或一个块的冗余权限列做内存判断；
-- ``visibility_filters``：清单查询用的 SQL 条件。
-"""
+"""文档的公开与私有设置，以及检索和列表查询共用的可见性规则。"""
 
 from __future__ import annotations
 
 from sqlalchemy import or_
 
 from app.core.auth import Principal
+from app.core.errors import ValidationFailed
 from app.db.models import KbDocument
+
+
+def validate_visibility(visibility: str) -> None:
+    if visibility not in ("private", "public"):
+        raise ValidationFailed("visibility 仅支持 private / public")
 
 
 def can_view_document(

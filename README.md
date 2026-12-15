@@ -392,7 +392,7 @@ npm --prefix frontend run build               # 前端构建
 # 下载数据集（hf-mirror，命令见上文的 README）后构建评测集
 uv run --with pyarrow python tests/build_medical_evalset.py
 
-# 建评测库并运行六轨评测（种子固定 42 可复现，结果写入 tests/data/medical/results/）
+# 建评测库并运行六个评测维度（种子固定 42 可复现，结果写入 tests/data/medical/results/）
 uv run python tests/eval_medical.py ingest --source all
 uv run python tests/eval_medical.py retrieve --source cmedqa --limit 200
 uv run python tests/eval_medical.py retrieve --source huatuo --limit 200

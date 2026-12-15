@@ -37,7 +37,7 @@ from app.retrieval import bm25 as bm25_module
 from app.retrieval.evidence import evaluate_gate, keyword_coverage, select_evidence
 from app.retrieval.fusion import dense_topk, rrf_merge
 from app.retrieval.query import QueryPlan, preprocess
-from app.retrieval.rerank import rerank
+from app.retrieval.rerank import RerankedItem, rerank
 from app.retrieval.results import ChannelHit, EvidenceBlock, RetrievalResult
 
 logger = logging.getLogger(__name__)
@@ -111,7 +111,7 @@ class RetrievalService:
 
         expected = self._expected_state(session_factory, kb_id, tenant_id)
         if expected is None:
-            return self._insufficient(result)  # 库里还没有任何建好的索引
+            return self._apply_gate(result)  # 库里还没有任何建好的索引
         loaded = await self._cache.ensure_loaded(
             session_factory=session_factory,
             kb_id=kb_id,
@@ -122,11 +122,11 @@ class RetrievalService:
         )
         result.index_id = loaded.index_id
         if not loaded.chunk_ids:
-            return self._insufficient(result)  # 索引里一个块都没有
+            return self._apply_gate(result)  # 索引里一个块都没有
 
         allowed_ids = visible_chunk_ids(loaded, principal)
         if allowed_ids is not None and not allowed_ids:
-            return self._insufficient(result)  # 一个可见的块都没有
+            return self._apply_gate(result)  # 一个可见的块都没有
         return await self._rank_and_select(result, loaded, plan, tenant_id, allowed_ids, top_k)
 
     # ---------------------------------------------------------------- 快照
@@ -166,17 +166,14 @@ class RetrievalService:
             max_blocks=min(max(1, top_k), self._settings.evidence_max_blocks),
             mmr_lambda=self._settings.mmr_lambda,
         )
-        gate = self._evidence_gate(plan, evidence_ids, loaded, vector_hits, bool(fused))
 
-        result.status = "ok" if gate.status == "ok" else "insufficient_evidence"
         result.mode = mode
         result.lexical = [ChannelHit(cid, score) for cid, score in lexical]
         result.vector = [ChannelHit(cid, score, cosine=score) for cid, score in vector_hits]
         result.fused = [ChannelHit(cid, score) for cid, score in fused]
         result.reranked = [ChannelHit(item.chunk_id, item.rerank_score) for item in reranked]
-        result.evidence = self._evidence_blocks(evidence_ids, loaded, fused, reranked)
-        result.gate = gate.metrics
-        return result
+        result.evidence = self._evidence_blocks(evidence_ids, loaded, reranked)
+        return self._apply_gate(result, [loaded.records[cid].search_text for cid in evidence_ids])
 
     def _lexical_hits(
         self, loaded: LoadedIndex, plan: QueryPlan, allowed_ids: set[int] | None
@@ -219,56 +216,31 @@ class RetrievalService:
 
     # ---------------------------------------------------------------- 证据
 
-    def _insufficient(self, result: RetrievalResult) -> RetrievalResult:
-        """无索引 / 无块 / 无可见内容：统一按证据不足处理，交上层拒答。"""
-        gate = self._gate(has_candidates=False, top_cosine=None, keyword_coverage=0.0)
-        result.status = "insufficient_evidence"
+    def _apply_gate(
+        self, result: RetrievalResult, evidence_texts: list[str] | None = None
+    ) -> RetrievalResult:
+        """空索引、无可见块和正常检索共用同一套拒答规则和调试指标。"""
+        coverage = keyword_coverage(result.terms, evidence_texts) if evidence_texts else 0.0
+        gate = evaluate_gate(
+            has_candidates=bool(result.fused),
+            top_cosine=result.vector[0].cosine if result.vector else None,
+            keyword_coverage=coverage,
+            cosine_floor=self._settings.evidence_gate_cosine_floor,
+        )
+        result.status = gate.status
         result.gate = gate.metrics
         return result
 
-    def _evidence_gate(
-        self,
-        plan: QueryPlan,
-        evidence_ids: list[int],
-        loaded: LoadedIndex,
-        vector_hits: list[tuple[int, float]],
-        has_candidates: bool,
-    ):
-        """证据门：决定要不要让大模型开口。指标一并返回，方便调试观察。"""
-        coverage = (
-            keyword_coverage(
-                plan.terms, [loaded.records[cid].search_text for cid in evidence_ids]
-            )
-            if evidence_ids
-            else 0.0
-        )
-        return self._gate(
-            has_candidates=has_candidates,
-            top_cosine=vector_hits[0][1] if vector_hits else None,
-            keyword_coverage=coverage,
-        )
-
-    def _gate(self, *, has_candidates: bool, top_cosine: float | None, keyword_coverage: float):
-        return evaluate_gate(
-            has_candidates=has_candidates,
-            top_cosine=top_cosine,
-            keyword_coverage=keyword_coverage,
-            cosine_floor=self._settings.evidence_gate_cosine_floor,
-        )
-
+    @staticmethod
     def _evidence_blocks(
-        self,
-        evidence_ids: list[int],
-        loaded: LoadedIndex,
-        fused: list[tuple[int, float]],
-        reranked: list,
+        evidence_ids: list[int], loaded: LoadedIndex, reranked: list[RerankedItem]
     ) -> list[EvidenceBlock]:
-        """把选中的块 ID 还原成带正文和定位的证据块，给生成模型用。"""
-        rrf_scores = dict(fused)
-        rerank_scores = {item.chunk_id: item.rerank_score for item in reranked}
+        """按 MMR 入选顺序组装证据，保留每个块的原始融合分和重排分。"""
+        scores = {item.chunk_id: item for item in reranked}
         blocks = []
         for chunk_id in evidence_ids:
             record = loaded.records[chunk_id]
+            item = scores[chunk_id]
             blocks.append(
                 EvidenceBlock(
                     chunk_id=chunk_id,
@@ -276,8 +248,8 @@ class RetrievalService:
                     title_path=record.title_path,
                     content=record.content,
                     source_locator=record.source_locator,
-                    rrf_score=rrf_scores.get(chunk_id, 0.0),
-                    rerank_score=rerank_scores.get(chunk_id, 0.0),
+                    rrf_score=item.fused_score,
+                    rerank_score=item.rerank_score,
                 )
             )
         return blocks

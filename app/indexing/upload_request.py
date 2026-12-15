@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.core.auth import Principal
 from app.core.config import Settings
 from app.core.errors import ValidationFailed
+from app.core.visibility import validate_visibility
 from app.db.models import KbCollection
 from app.db.upload_guard import object_uri_hash
 from app.indexing.upload_idempotency import IdempotencyKey, IdempotencyLedger, open_ledger
@@ -91,8 +92,7 @@ def prepare_upload(session: Session, command: UploadCommand) -> UploadPlan:
 
 
 def _validate_request(command: UploadCommand) -> None:
-    if command.visibility not in ("private", "public"):
-        raise ValidationFailed("visibility 仅支持 private / public")
+    validate_visibility(command.visibility)
     key = command.idempotency_key
     if key is not None and (not key or len(key) > 512):
         raise ValidationFailed("Idempotency-Key 长度须为 1 至 512 个字符")

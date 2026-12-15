@@ -9,11 +9,12 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 
-from sqlalchemy import func
+import numpy as np
 from sqlalchemy.orm import sessionmaker
 
 from app.db.models import KbChunk, KbEmbedding, KbIndex
 from app.indexing.jobs import LeaseKeeper
+from app.schemas.contracts import ChunkDraft
 
 EMBED_BATCH_ROWS = 200  # 每批入库的 chunk 行数
 
@@ -24,7 +25,7 @@ class DraftRow:
 
     doc_version_id: int
     document_id: int
-    draft: object  # ChunkDraft
+    draft: ChunkDraft
     uploader_user_id: int = 1
     visibility: str = "public"
     org_tag_id: int | None = None
@@ -34,21 +35,22 @@ def insert_chunks(
     session_factory: sessionmaker,
     index_id: int,
     rows: list[DraftRow],
-    vectors,
+    vectors: np.ndarray,
     lease: LeaseKeeper,
 ) -> None:
-    """分批写入块与对应向量；批次之间续租，避免长任务失租。"""
+    """向新快照分批写入。向量与草稿顺序一致，两者按同一段下标取出。"""
     with session_factory() as session:
         kb_id = session.get(KbIndex, index_id).kb_id
-        chunk_nos: dict[int, int] = {}  # 每个文件版本内已写入的块数
-        batches = [
-            rows[start : start + EMBED_BATCH_ROWS]
-            for start in range(0, len(rows), EMBED_BATCH_ROWS)
-        ]
-        for position, batch_rows in enumerate(batches):
-            batch = [_chunk(kb_id, index_id, row, chunk_nos) for row in batch_rows]
-            _store_batch(session, index_id, batch, vectors)
-            if position < len(batches) - 1:  # 最后一批之后不再续租
+        chunk_nos: dict[int, int] = {}  # 同一文件版本的块号跨批次连续
+        for start in range(0, len(rows), EMBED_BATCH_ROWS):
+            end = start + EMBED_BATCH_ROWS
+            chunks = [_chunk(kb_id, index_id, row, chunk_nos) for row in rows[start:end]]
+            session.add_all(chunks)
+            session.flush()  # 先取得块 ID，再写对应向量
+            for chunk, vector in zip(chunks, vectors[start:end], strict=True):
+                session.add(KbEmbedding(chunk_id=chunk.id, embedding=vector))
+            session.commit()
+            if end < len(rows):
                 lease.renew()
 
 
@@ -76,15 +78,3 @@ def _chunk(kb_id: int, index_id: int, row: DraftRow, chunk_nos: dict[int, int]) 
         visibility=row.visibility,
         org_tag_id=row.org_tag_id,
     )
-
-
-def _store_batch(session, index_id: int, batch: list[KbChunk], vectors) -> None:
-    """写入一批块及其向量并提交；向量按该快照内已入库的块数顺位对应。"""
-    stored = (
-        session.query(func.count(KbChunk.id)).filter(KbChunk.index_id == index_id).scalar() or 0
-    )
-    session.add_all(batch)
-    session.flush()
-    for i, chunk in enumerate(batch):
-        session.add(KbEmbedding(chunk_id=chunk.id, embedding=vectors[stored + i]))
-    session.commit()

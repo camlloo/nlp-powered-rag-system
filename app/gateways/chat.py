@@ -146,26 +146,18 @@ class ChatGateway:
     async def _open_stream(
         self, system_prompt: str, user_payload: str, max_tokens: int | None
     ):
-        async def open(stream_options: dict | None):
-            extra = {"stream_options": stream_options} if stream_options else {}
-            return await self._client.chat.completions.create(
-                **self._request_args(system_prompt, user_payload, max_tokens),
-                stream=True,
-                **extra,
-            )
-
-        def with_usage():
-            return open({"include_usage": True})
-
-        def without_usage():
-            return open(None)
-
+        """优先请求服务端用量，仅在端点不支持 stream_options 时去掉该参数重试。"""
+        create = self._client.chat.completions.create
+        args = self._request_args(system_prompt, user_payload, max_tokens)
         try:
-            return await with_retries(with_usage, settings=self._settings)
-        except Exception as exc:  # noqa: BLE001  部分兼容端点不支持 stream_options
+            return await with_retries(
+                lambda: create(**args, stream=True, stream_options={"include_usage": True}),
+                settings=self._settings,
+            )
+        except Exception as exc:  # noqa: BLE001  兼容端点返回的异常类型不统一
             if "stream_options" not in str(exc):
                 raise
-            return await with_retries(without_usage, settings=self._settings)
+            return await with_retries(lambda: create(**args, stream=True), settings=self._settings)
 
     async def _read_stream(self, stream):
         """逐块产出 (增量文本, 本块的 finish_reason, 服务端报告的累计 token)。
